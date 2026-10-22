@@ -265,7 +265,10 @@ main' = do
               die $ "TxAssembly.buildTx: invalid builder parameters: " ++ reason
             Left (TxAssembly.LedgerFailure reason) ->
               die $ "TxAssembly.buildTx: ledger construction failed: " ++ reason
-            Right (tx, txRef, outputFunds) -> do
+            Right (tx, outputFunds) -> do
+              -- The `TxRef` with both identifiers, the "txId" and the "txHash"
+              -- over the chain's encoding, 'Chain.builtFromTx''s business.
+              let txRef = Chain.builtFromTx tx
               -- Trace the newly built transaction
               -- (TxCentrifuge.Builder.NewTx), purely a construction event, no
               -- pipe/queue info.

@@ -203,6 +203,10 @@ library cardano
   -- LEIOS_PROTOTYPE conditionals, which keeps this module CPP free.
   if flag(leios-prototype)
     exposed-modules:  Cardano.Benchmarking.TxCentrifuge.NodeToNode.LeiosFetch
+    -- "Chain.hs" takes the hash an endorser block lists over this era's
+    -- block-inclusion encoding, which only this package provides. See
+    -- ('Chain.txChainBytes').
+    build-depends:    cardano-ledger-dijkstra
 
 --------------------------------------------------------------------------------
 

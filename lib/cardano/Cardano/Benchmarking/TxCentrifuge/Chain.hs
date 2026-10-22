@@ -1,6 +1,7 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ImportQualifiedPost #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE TypeApplications #-}
 
 --------------------------------------------------------------------------------
 
@@ -66,11 +67,12 @@ module Cardano.Benchmarking.TxCentrifuge.Chain
     -- when its source had one, which is why a ref read from an endorser block
     -- has no 'txRefId'.
     TxId, TxHash
-    -- A transaction as the source that gave it to us knows it. Only 'Built' is
-    -- exported, the shape with no chain position, so anything may make one off
-    -- chain; the chain-read shapes are made in this module alone, which is
-    -- what makes a ref's block worth trusting.
-  , TxRef (Built)
+    -- A transaction as the source that gave it to us knows it. No constructor
+    -- is exported: 'builtFromTx' is the only ref anything outside can make,
+    -- and it is the shape with no chain position, which is what makes a ref's
+    -- block worth trusting.
+  , TxRef
+  , builtFromTx
   , txRefHash, txRefId, txRefBlock
     -- * Block type.
   , CardanoBlock
@@ -120,6 +122,11 @@ import Cardano.Crypto.Hash qualified as Hash
 import Cardano.Ledger.Binary.Plain qualified as Plain
 import Cardano.Ledger.Block qualified as LedgerBlock
 import Cardano.Ledger.Core qualified as Core
+#ifdef LEIOS_PROTOTYPE
+-- Only this era has two formats to choose between (see 'txChainBytes').
+import Cardano.Ledger.Binary qualified as Binary
+import Cardano.Ledger.Dijkstra.Tx qualified as Dijkstra
+#endif
 ---------------------------------
 -- ouroboros-consensus:cardano --
 ---------------------------------
@@ -165,8 +172,8 @@ type TxHash = Hash.Hash Hash.Blake2b_256 BS.ByteString
 -- Three sources, so three shapes. Each names what it knows instead of leaving
 -- a reader to work out which combinations occur.
 data TxRef
-  = -- | Built here ('TxAssembly.buildTx'): both identifiers, and no block,
-    -- nothing having seen the transaction anywhere yet.
+  = -- | Built here ('builtFromTx'): both identifiers, and no block, nothing
+    -- having seen the transaction anywhere yet.
     Built !TxHash !TxId
     -- | Read from a ranking block's body ('extractTxRefs'): both identifiers
     -- and the block it was read in.
@@ -176,6 +183,20 @@ data TxRef
     -- enter the chain.
   | InEb !TxHash !BlockNo !SlotNo
   deriving Show
+
+-- | 'Built' from the transaction it is a ref for, which is the only way to
+-- make one: both identifiers are derived here, so a caller cannot pair a hash
+-- with the wrong id or take the hash over the wrong encoding.
+--
+-- The id comes off the ledger transaction, as it does for one read from a
+-- block, and not from @Api.getTxId . Api.getTxBody@: taking a body back out of
+-- a signed transaction is deprecated as of cardano-api 11.1.1, which points at
+-- the experimental API instead.
+builtFromTx :: Api.Tx Era -> TxRef
+builtFromTx tx@(Api.ShelleyTx _ ledgerTx) =
+  Built
+    (hashTxBytes (txChainBytes tx))
+    (Api.fromShelleyTxId (Core.txIdTx ledgerTx))
 
 -- | The hash, which every shape has.
 txRefHash :: TxRef -> TxHash
@@ -293,7 +314,13 @@ extractTxRefs block =
        Cardano.BlockAlonzo   blk -> extractFromShelleyBlock blockNo slotNo blk
        Cardano.BlockBabbage  blk -> extractFromShelleyBlock blockNo slotNo blk
        Cardano.BlockConway   blk -> extractFromShelleyBlock blockNo slotNo blk
+#ifdef LEIOS_PROTOTYPE
+       -- This era's two formats make the choice explicit, and a ref read from
+       -- a body has to carry the same hash an endorser block would give it.
+       Cardano.BlockDijkstra blk -> extractFromDijkstraBlock blockNo slotNo blk
+#else
        Cardano.BlockDijkstra blk -> extractFromShelleyBlock blockNo slotNo blk
+#endif
 
 -- | 'extractTxRefs' for a Shelley-based ranking block.
 --
@@ -336,18 +363,71 @@ extractFromShelleyBlock blockNo slotNo shelleyBlock =
          | tx <- toList txSeq
          ]
 
+#ifdef LEIOS_PROTOTYPE
+
+-- | 'extractTxRefs' for a Dijkstra ranking block.
+--
+-- The same read as 'extractFromShelleyBlock', with the hash taken over the
+-- block-inclusion encoding instead of the mempool one, which is the encoding
+-- this era's blocks and endorser blocks both commit to (see 'txChainBytes').
+extractFromDijkstraBlock
+  :: BlockNo
+  -> SlotNo
+  -> Shelley.ShelleyBlock proto Eras.DijkstraEra
+  -> [TxRef]
+extractFromDijkstraBlock blockNo slotNo shelleyBlock =
+  case Shelley.shelleyBlockRaw shelleyBlock of
+    LedgerBlock.Block _ body ->
+      let txSeq = getConst (Core.txSeqBlockBodyL Const body)
+      in [ InBody
+             -- Wrapped as a cardano-api transaction and unwrapped again, so
+             -- that the encoding has one definition: a transaction read from a
+             -- body and one built here cannot disagree about it.
+             (hashTxBytes (txChainBytes (Api.ShelleyTx era tx)))
+             (Api.fromShelleyTxId (Core.txIdTx tx))
+             blockNo
+             slotNo
+         | tx <- toList txSeq
+         ]
+
+#endif
+
 -- | Hash a transaction\'s serialised bytes into a 'TxHash'.
 --
--- The preimage is the transaction\'s own CBOR, the bytes a mempool submission
--- carries. An EB entry is built by hashing @toCBOR@ of the ledger transaction
--- under @Blake2b_256@ and recording @BS.length@ of those same bytes, and
--- cardano-api\'s 'Api.serialiseToCBOR' is @Plain.serialize'@ of that very
--- value, so the two agree byte for byte. The recorded length is what makes
--- the size a usable cross-check should the hashes ever stop matching: an EB
--- entry whose size matches a submitted transaction while its hash does not
--- means the preimage changed.
+-- The preimage has to be the encoding /the chain/ hashes, which is the
+-- block-inclusion one, not the mempool one we submit (see 'txChainBytes').
+-- An endorser block entry is the @Blake2b_256@ of those bytes beside their
+-- 'BS.length', and that recorded length is the cross-check when the hashes
+-- stop matching: a Dijkstra transaction is 370 bytes submitted and 371 in a
+-- block, the @is_valid@ flag the forger appends, so an entry one byte longer
+-- than what we announced is this preimage having moved again.
 hashTxBytes :: BS.ByteString -> TxHash
 hashTxBytes = Hash.hashWith id
+
+-- | The bytes the chain hashes for a transaction, which is what 'TxHash' is
+-- taken over everywhere.
+--
+-- A top-level Dijkstra transaction has two wire formats. The mempool one,
+-- @[body, wits, aux]@, is what we submit and what cardano-api\'s
+-- 'Api.serialiseToCBOR' gives. The block one, @[body, wits, aux, is_valid]@,
+-- is what a block body carries and what an endorser block entry is hashed
+-- over, the trailing flag being the block producer\'s. They differ by that one
+-- byte, so only the second can key a backlog that an endorser block has to
+-- match. Earlier eras have a single format and need no choice.
+txChainBytes :: Api.Tx Era -> BS.ByteString
+#ifdef LEIOS_PROTOTYPE
+-- Versioned, as every ledger encoder is, and the era's own low version is what
+-- @Core.toEraCBOR@ would pick. The version decides nothing here: the body, the
+-- witnesses and the auxiliary data each carry their own bytes, so only the list
+-- header and the trailing flag are written fresh.
+txChainBytes (Api.ShelleyTx _ ledgerTx) =
+  Plain.serializeEncoding'
+    (Binary.toPlainEncoding
+      (Core.eraProtVerLow @Eras.DijkstraEra)
+      (Dijkstra.toCBORForBlockInclusion ledgerTx))
+#else
+txChainBytes = Api.serialiseToCBOR
+#endif
 
 --------------------------------------------------------------------------------
 -- Protocol boundary.

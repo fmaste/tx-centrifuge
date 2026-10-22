@@ -62,14 +62,16 @@ txTests = Tasty.testGroup "node"
       case TxAssembly.buildTx era [(signKey, addr)] [fund] 1 fee of
         Left err ->
           HUnit.assertFailure $ "buildTx failed: " ++ show err
-        Right (tx, txRef, outFunds) -> do
+        Right (tx, outFunds) -> do
           -- One output fund recycled.
           length outFunds @?= 1
-          -- The key's id is the body's, derived here independently.
-          Chain.txRefId txRef @?= Just (Api.getTxId (Api.getTxBody tx))
-          -- The key's hash is of the signed transaction's bytes, which is what
-          -- an endorser block lists, not of its body.
-          Chain.txRefHash txRef @?= Chain.hashTxBytes (Api.serialiseToCBOR tx)
+          -- The ref 'Main.hs' builds from the transaction: the body's id, and
+          -- no block, nothing having seen this transaction yet. Which encoding
+          -- its hash is taken over is 'Chain.builtFromTx''s business and is not
+          -- reproduced here.
+          let txRef = Chain.builtFromTx tx
+          Chain.txRefId    txRef @?= Just (Api.getTxId (Api.getTxBody tx))
+          Chain.txRefBlock txRef @?= Nothing
           -- Output value = input - fee.
           Fund.fundLovelace (head outFunds) @?= (10_000_000 - 200_000)
           -- The recycled fund's TxIn references the new tx.
@@ -85,7 +87,7 @@ txTests = Tasty.testGroup "node"
              [fund1, fund2] 3 fee of
         Left err ->
           HUnit.assertFailure $ "buildTx failed: " ++ show err
-        Right (_tx, _txRef, outFunds) -> do
+        Right (_tx, outFunds) -> do
           -- Three output funds.
           length outFunds @?= 3
           -- Total output = total input - fee.
@@ -167,7 +169,7 @@ txTests = Tasty.testGroup "node"
         Left err ->
           error $ "throughput test: buildTx failed at iteration "
             ++ show remaining ++ ": " ++ show err
-        Right (_, _, outFunds) ->
+        Right (_, outFunds) ->
           go (remaining - 1) (head outFunds) addr signKey fee
 
 --------------------------------------------------------------------------------

@@ -34,7 +34,6 @@ import Cardano.Ledger.Coin qualified as L
 -------------------
 -- tx-centrifuge --
 -------------------
-import Cardano.Benchmarking.TxCentrifuge.Chain qualified as Chain
 import Cardano.Benchmarking.TxCentrifuge.Fund ( Fund(..) )
 
 --------------------------------------------------------------------------------
@@ -67,13 +66,12 @@ data BuildError
 -- @numOutputs@ outputs, distributed round-robin over the destinations: output
 -- @i@ pays to destination @i \`mod\` n@, where @n@ is the number of
 -- destinations given, and its recycled fund is keyed with that destination's
--- signing key. Returns the signed transaction, its 'Chain.TxRef' and the
--- recycled funds (one per output).
+-- signing key. Returns the signed transaction and the recycled funds (one per
+-- output).
 --
--- The key carries both of a transaction's identifiers, the 'Chain.TxId' that
--- a ranking block's (Praos) body gives and the 'Chain.TxHash' that an endorser
--- block (Leios) lists. Deriving the hash here costs one serialisation more than
--- the submission path already does for the size it announces.
+-- No identifiers: a transaction's id and hash are derived from the transaction
+-- by @Chain.builtFromTx@, and which encoding the hash is taken over is the
+-- chain's business, not this builder's.
 --
 -- Signing keys are extracted from the input funds. If inputs belong to
 -- different keys, all unique keys are used as witnesses. Multiple destinations
@@ -87,11 +85,10 @@ data BuildError
 -- code builds transactions in any Shelley-based era.
 -- No Plutus, no metadata, fixed fee.
 buildTx
-  -- The class as well as the witness: the witness builds and signs, the class
-  -- is what 'Api.serialiseToCBOR' needs for the 'Chain.TxHash'.
-  :: forall era. Api.IsShelleyBasedEra era
+  -- The witness alone, no class: every era-indexed call below takes it. The
+  -- 'forall' is for the where clause's annotations, not for a constraint.
   -- | Target era (also fixes the address and output transaction types).
-  => Api.ShelleyBasedEra era
+  :: forall era. Api.ShelleyBasedEra era
   -- | Destinations for outputs: signing key and its address (which embeds
   -- the network identifier). Must be non-empty.
   -> [(Api.SigningKey Api.PaymentKey, Api.AddressInEra era)]
@@ -101,7 +98,7 @@ buildTx
   -> Natural
   -- | Fee.
   -> L.Coin
-  -> Either BuildError (Api.Tx era, Chain.TxRef, [Fund])
+  -> Either BuildError (Api.Tx era, [Fund])
 buildTx sbe destinations inFunds numOutputs fee
   | null destinations = Left (InvalidInput "no destinations")
   | null inFunds      = Left (InvalidInput "no input funds")
@@ -132,18 +129,13 @@ buildTx sbe destinations inFunds numOutputs fee
                            txBody
                            (map Api.WitnessPaymentKey uniqueKeys)
               txId = Api.getTxId txBody
-              -- 'Chain.Built': both identifiers and no block, nothing having
-              -- seen this transaction yet.
-              txRef = Chain.Built
-                        (Chain.hashTxBytes (Api.serialiseToCBOR signedTx))
-                        txId
               outFunds = [ Fund { fundTxIn     = Api.TxIn txId (Api.TxIx ix)
                                 , fundLovelace = amt
                                 , fundSignKey  = fst (destinationFor ix)
                                 }
                          | (ix, amt) <- zip [0..] outAmounts
                          ]
-          in Right (signedTx, txRef, outFunds)
+          in Right (signedTx, outFunds)
   where
 
     totalIn :: Integer
