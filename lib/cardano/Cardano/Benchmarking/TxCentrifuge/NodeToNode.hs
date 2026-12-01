@@ -69,7 +69,7 @@ import Cardano.Network.NodeToNode qualified as NtN
 -----------------------------------
 import Ouroboros.Consensus.Network.NodeToNode qualified as NetN2N
 #ifdef LEIOS_PROTOTYPE
-import LeiosDemoOnlyTestFetch qualified as LF
+import Ouroboros.Consensus.Network.LeiosFetch qualified as LeiosNet
 #endif
 ---------------------------------------------
 -- ouroboros-consensus:ouroboros-consensus --
@@ -293,13 +293,8 @@ mkKeepAliveMiniProtocol codecs tracers client = NetMux.MiniProtocol
           Driver.runPeerWithLimits
             (Tracing.trKeepAlive tracers)
             (NetN2N.cKeepAliveCodec codecs)
-#ifdef LEIOS_PROTOTYPE
-            -- Branch "leios-prototype" fixed these limits; every release still
-            -- asks for a size function. `const 0` means no limit.
-            KACodec.byteLimitsKeepAlive
-#else
+            -- `const 0` means no limit.
             (KACodec.byteLimitsKeepAlive (const 0))
-#endif
             KACodec.timeLimitsKeepAlive
             channel
             $ KAClient.keepAliveClientPeer client
@@ -308,11 +303,12 @@ mkKeepAliveMiniProtocol codecs tracers client = NetMux.MiniProtocol
 #ifdef LEIOS_PROTOTYPE
 -- | Build a LeiosFetch mini-protocol.
 --
--- Number, start mode and limits follow how ouroboros-consensus runs it
--- (@Ouroboros.Consensus.Network.NodeToNode@): 19, on demand, and the ingress
--- queue that @leiosFetchProtocolLimits@ derives from the Leios fetch
--- environment. It sits in the hot bundle with ChainSync and BlockFetch, since
--- it exists to complete what they deliver.
+-- Number, start mode and limits follow how ouroboros-consensus runs it: 19, on
+-- demand, and an ingress queue of @maxLeiosFetchIngressBytes@ plus the framing
+-- margin. That sizing is reproduced here rather than imported, since upstream
+-- keeps its @leiosFetchProtocolLimits@ to itself. It sits in the hot bundle
+-- with ChainSync and BlockFetch, since it exists to complete what they
+-- deliver.
 mkLeiosFetchMiniProtocol
   :: N2NCodecs
   -> LeiosFetch.LeiosFetchClient
@@ -322,12 +318,16 @@ mkLeiosFetchMiniProtocol
        (NetCtx.ResponderContext NtN.RemoteAddress)
        BSL.ByteString IO () Void
 mkLeiosFetchMiniProtocol codecs client = NetMux.MiniProtocol
-  { NetMux.miniProtocolNum    = LF.leiosFetchMiniProtocolNum
+  { NetMux.miniProtocolNum    = LeiosNet.leiosFetchMiniProtocolNum
   , NetMux.miniProtocolStart  = Mux.StartOnDemand
-  , NetMux.miniProtocolLimits = NetN2N.leiosFetchProtocolLimits
+  , NetMux.miniProtocolLimits = NetMux.MiniProtocolLimits
+      { NetMux.maximumIngressQueue =
+          NtN.addSafetyMargin LeiosNet.maxLeiosFetchIngressBytes
+      }
   , NetMux.miniProtocolRun    = NetMux.InitiatorProtocolOnly
       $ NetMux.MiniProtocolCb $ \_ctx channel ->
-          Driver.runPeer mempty (NetN2N.cLeiosFetchCodec codecs) channel client
+          Driver.runPipelinedPeer
+            mempty (NetN2N.cLeiosFetchCodec codecs) channel client
   }
 
 #endif

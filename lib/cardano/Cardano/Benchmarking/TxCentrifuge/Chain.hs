@@ -1,6 +1,8 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE ImportQualifiedPost #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
 --------------------------------------------------------------------------------
@@ -89,7 +91,7 @@ module Cardano.Benchmarking.TxCentrifuge.Chain
 #ifdef LEIOS_PROTOTYPE
     -- * Leios endorser blocks.
     -- The Leios types themselves are not re-exported: callers that name them
-    -- import "LeiosDemoTypes" qualified, as this module does.
+    -- import "Ouroboros.Consensus.Leios.Types" qualified, as this module does.
   , leiosAnnouncedPoint
   , leiosCarriesCert
   , leiosEbTxRefs
@@ -119,13 +121,14 @@ import Cardano.Crypto.Hash qualified as Hash
 --------------------
 -- cardano-ledger --
 --------------------
-import Cardano.Ledger.Binary.Plain qualified as Plain
+import Cardano.Ledger.Binary qualified as Binary
 import Cardano.Ledger.Block qualified as LedgerBlock
 import Cardano.Ledger.Core qualified as Core
 #ifdef LEIOS_PROTOTYPE
--- Only this era has two formats to choose between (see 'txChainBytes').
-import Cardano.Ledger.Binary qualified as Binary
-import Cardano.Ledger.Dijkstra.Tx qualified as Dijkstra
+-- Internal because the ledger will not vouch that arbitrary bytes were
+-- submitted; here it only re-wraps a block transaction to reach an encoder
+-- (see 'extractFromShelleyBlock').
+import Cardano.Ledger.MempoolTx.Internal qualified as MempoolTx
 #endif
 ---------------------------------
 -- ouroboros-consensus:cardano --
@@ -140,8 +143,15 @@ import Ouroboros.Consensus.Shelley.Ledger.Mempool qualified as Mempool
 import Ouroboros.Consensus.Block qualified as Block
 import Ouroboros.Consensus.Ledger.SupportsMempool qualified as SupportsMempool
 #ifdef LEIOS_PROTOTYPE
-import LeiosDemoTypes qualified as Leios
-import Ouroboros.Consensus.Storage.LedgerDB.Forker qualified as Forker
+-- Pins @proto@ for the header-view read: @ValidateView@ is a non-injective
+-- type family, so nothing else determines it (see 'shelleyLeiosAnnouncement').
+import Data.Proxy (Proxy (..))
+import Ouroboros.Consensus.Leios.Protocol qualified as LeiosProto
+import Ouroboros.Consensus.Leios.Types qualified as Leios
+import Ouroboros.Consensus.Shelley.Protocol.Abstract
+  ( ProtocolHeaderSupportsProtocol
+  , protocolHeaderView
+  )
 #endif
 -------------------
 -- tx-centrifuge --
@@ -158,8 +168,9 @@ import Cardano.Benchmarking.TxCentrifuge.Era (Era, era, eraName)
 type TxId = Api.TxId
 
 -- | Blake2b-256 of the whole serialised transaction, which is how an endorser
--- block lists the transactions it carries. @LeiosDemoTypes@ calls it a
--- @TxHash@, see the section header for how it differs from 'TxId'.
+-- block lists the transactions it carries. "Ouroboros.Consensus.Leios.Types"
+-- calls it a @TxHash@ too, differing only in the phantom type it is indexed
+-- by; see the section header for how it differs from 'TxId'.
 type TxHash = Hash.Hash Hash.Blake2b_256 BS.ByteString
 
 -- | A transaction as one source knows it: always its 'TxHash', and whatever
@@ -240,7 +251,7 @@ instance Ord TxRef where
 --------------------------------------------------------------------------------
 
 -- | The Cardano ranking block (RB) type used throughout the benchmarking tool.
--- An endorser block is a @LeiosEb@ and is not this type.
+-- An endorser block is an @EndorserBlock@ and is not this type.
 type CardanoBlock = Cardano.CardanoBlock Eras.StandardCrypto
 
 -- | A block's height and slot, aliased from @ouroboros-consensus@ so that a
@@ -335,8 +346,39 @@ extractTxRefs block =
 -- era\'s rules a block follows; ranking versus endorser says what role it plays
 -- under Leios. Every block on the Praos chain is a ranking block, Byron ones
 -- included, and only Dijkstra ranking blocks can carry Leios fields.
+--
+-- The encoder has to be named, and the two pinned ledgers disagree about
+-- which one a top-level transaction still has.
+--
+-- A block body yields top-level transactions, @Core.Tx Core.TopTx@. In the
+-- non-Leios ledger 'Binary.EncCBOR' encodes one directly, at the era's own
+-- lowest protocol version — the way the ledger asks for a transaction's bytes
+-- when it measures their wire size. In the Leios-prototype ledger a
+-- @Tx TopTx@ has /no/ reachable encoder at all (neither @ToCBOR@ nor
+-- 'Binary.EncCBOR' — only Dijkstra's is memoized and only it has
+-- @SafeToHash@), so the transaction is wrapped back into the ledger's
+-- @MempoolTx@, whose 'Binary.EncCBOR' every Shelley-based era keeps (it is a
+-- superclass of the pinned consensus's @ShelleyBasedEra@). For every era this
+-- function serves, the submission format and the block format are the same
+-- bytes (the pinned consensus says so in
+-- @Test.Consensus.Shelley.BlockTxs@), and Dijkstra, where they differ by the
+-- @is_valid@ flag, never reaches here: 'extractTxRefs' sends it to
+-- 'extractFromDijkstraBlock'. The version decides nothing in either build:
+-- the body, the witnesses and the auxiliary data each carry their own bytes,
+-- so only the list header is written fresh.
+--
+-- It is named in the context because 'Core.EraBlockBody' does not reach it
+-- through the data family. Every call site fixes the era, so it is discharged
+-- there and never reaches 'extractTxRefs'.
 extractFromShelleyBlock
-  :: Core.EraBlockBody ledgerEra
+  :: forall proto ledgerEra.
+     ( Core.EraBlockBody ledgerEra
+#ifdef LEIOS_PROTOTYPE
+     , Binary.EncCBOR (MempoolTx.MempoolTx ledgerEra)
+#else
+     , Binary.EncCBOR (Core.Tx Core.TopTx ledgerEra)
+#endif
+     )
   => BlockNo
   -> SlotNo
   -> Shelley.ShelleyBlock proto ledgerEra
@@ -356,7 +398,14 @@ extractFromShelleyBlock blockNo slotNo shelleyBlock =
     LedgerBlock.Block _ body ->
       let txSeq = getConst (Core.txSeqBlockBodyL Const body)
       in [ InBody
-             (hashTxBytes (Plain.serialize' tx))
+#ifdef LEIOS_PROTOTYPE
+             (hashTxBytes
+               (Binary.serialize' (Core.eraProtVerLow @ledgerEra)
+                 (MempoolTx.UnsafeMkMempoolTx tx)))
+#else
+             (hashTxBytes
+               (Binary.serialize' (Core.eraProtVerLow @ledgerEra) tx))
+#endif
              (Api.fromShelleyTxId (Core.txIdTx tx))
              blockNo
              slotNo
@@ -416,15 +465,19 @@ hashTxBytes = Hash.hashWith id
 -- match. Earlier eras have a single format and need no choice.
 txChainBytes :: Api.Tx Era -> BS.ByteString
 #ifdef LEIOS_PROTOTYPE
--- Versioned, as every ledger encoder is, and the era's own low version is what
--- @Core.toEraCBOR@ would pick. The version decides nothing here: the body, the
--- witnesses and the auxiliary data each carry their own bytes, so only the list
--- header and the trailing flag are written fresh.
-txChainBytes (Api.ShelleyTx _ ledgerTx) =
-  Plain.serializeEncoding'
-    (Binary.toPlainEncoding
-      (Core.eraProtVerLow @Eras.DijkstraEra)
-      (Dijkstra.toCBORForBlockInclusion ledgerTx))
+-- The transaction's memoized original bytes, which the pinned ledger keeps in
+-- the block-inclusion form: a Dijkstra @Tx TopTx@ is a @MemoBytes@ whose
+-- bytes are @[body, wits, aux, is_valid]@, whether it was built here (the
+-- bytes are laid down at construction) or decoded out of a block body (the
+-- annotator keeps the slice of the block). No encoder and no protocol
+-- version are involved, which is the point: the ledger itself defines the
+-- block-inclusion encoding as these very bytes
+-- (@toCBORForBlockInclusion = encodePreEncoded . originalBytes@), and the
+-- forging node hashes an endorser block entry over exactly them
+-- (@forgeLeiosEb … (originalBytes . extractTx)@ in the pinned consensus's
+-- Forge module). 'Core' re-exports "Cardano.Ledger.Hashes", which is where
+-- @originalBytes@ lives.
+txChainBytes (Api.ShelleyTx _ ledgerTx) = Core.originalBytes ledgerTx
 #else
 txChainBytes = Api.serialiseToCBOR
 #endif
@@ -475,11 +528,34 @@ fromGenTxId (Cardano.GenTxIdDijkstra (Mempool.ShelleyTxId i)) =
 -- block's body either way, so 'extractTxRefs' never finds them: they are fetched
 -- over the LeiosFetch mini-protocol.
 --
--- Only the Dijkstra era announces anything; every earlier era returns 'Nothing',
--- so a pre-Leios chain costs one pattern match per ranking block.
+-- Only the Dijkstra era announces anything; earlier eras return 'Nothing'.
+-- The announcement carries no slot, only the electee, the EB's hash and its
+-- size, so the point is rebuilt from the announcing header's own slot (read
+-- through the protocol's header view: a chain follower has headers, not ledger
+-- states).
 leiosAnnouncedPoint :: CardanoBlock -> Maybe Leios.LeiosPoint
-leiosAnnouncedPoint =
-  fmap fst . Forker.headerLeiosAnnouncement . Block.getHeader
+leiosAnnouncedPoint block = case Block.getHeader block of
+  Cardano.HeaderDijkstra hdr ->
+    Leios.MkLeiosPoint (Block.blockSlot block) . LeiosProto.announcementEbHash
+      <$> shelleyLeiosAnnouncement hdr
+  _ -> Nothing
+
+-- | The announcement a Shelley-based header carries, read through the
+-- protocol's header view.
+--
+-- Polymorphic in @proto@ on purpose: naming the concrete protocol would mean
+-- depending on @ouroboros-consensus:protocol@, and the pattern match at the
+-- call site fixes it anyway. The 'Proxy' cannot be avoided — @ValidateView@
+-- is a type family, so nothing else determines @proto@.
+shelleyLeiosAnnouncement ::
+  forall proto era.
+  (ProtocolHeaderSupportsProtocol proto, LeiosProto.LeiosProtocol proto) =>
+  Shelley.Header (Shelley.ShelleyBlock proto era) ->
+  Maybe LeiosProto.LeiosAnnouncement
+shelleyLeiosAnnouncement =
+  LeiosProto.getLeiosAnnouncement (Proxy @proto)
+    . protocolHeaderView @proto
+    . Shelley.shelleyHeaderRaw
 
 -- | Whether this ranking block carries a Leios certificate, making it a CertRB.
 --
@@ -497,8 +573,23 @@ leiosAnnouncedPoint =
 -- @praosStateLeiosAnnouncement@ is assigned from every new header, so a header
 -- carrying no announcement clears it. Only the immediately-previous
 -- announcement is ever certifiable.
+-- Read from the header, like 'leiosAnnouncedPoint'.
 leiosCarriesCert :: CardanoBlock -> Bool
-leiosCarriesCert = Forker.headerContainsLeiosCert . Block.getHeader
+leiosCarriesCert block = case Block.getHeader block of
+  Cardano.HeaderDijkstra hdr -> shelleyCarriesLeiosCert hdr
+  _ -> False
+
+-- | Whether a Shelley-based header says its block certifies an endorser block.
+-- Polymorphic in @proto@ for the same reason as 'shelleyLeiosAnnouncement'.
+shelleyCarriesLeiosCert ::
+  forall proto era.
+  (ProtocolHeaderSupportsProtocol proto, LeiosProto.LeiosProtocol proto) =>
+  Shelley.Header (Shelley.ShelleyBlock proto era) ->
+  Bool
+shelleyCarriesLeiosCert =
+  LeiosProto.getContainsLeiosCert (Proxy @proto)
+    . protocolHeaderView @proto
+    . Shelley.shelleyHeaderRaw
 
 -- | The transactions an endorser block lists, in order, as 'InEb' refs read in
 -- the ranking block the caller passes: the one that certified this EB, which
@@ -508,15 +599,16 @@ leiosCarriesCert = Forker.headerContainsLeiosCert . Block.getHeader
 -- are the whole content of one and the refs have no 'txRefId', which is the
 -- difference from what 'extractTxRefs' returns for a body.
 --
--- Upstream holds an entry\'s hash as @PackedBytes 32@, which is the
--- representation a 'TxHash' already is, so the conversion is total and carries
--- no cost. This is the only place a Leios type becomes one of ours: nothing
--- outside this module names @Leios.TxHash@, and 'InEb' is not exported, so
--- this is also the only place a ref can claim to have come from an EB.
-leiosEbTxRefs :: Leios.LeiosEb -> BlockNo -> SlotNo -> [TxRef]
+-- Upstream\'s @Leios.TxHash@ is the same hash as ours over the same bytes, and
+-- differs only in the phantom type it is indexed by, so 'Hash.castHash' is a
+-- total no-op. This is the only place a Leios type becomes one of ours:
+-- nothing outside this module names @Leios.TxHash@, and 'InEb' is not
+-- exported, so this is also the only place a ref can claim to have come from
+-- an EB.
+leiosEbTxRefs :: Leios.EndorserBlock -> BlockNo -> SlotNo -> [TxRef]
 leiosEbTxRefs eb blockNo slotNo =
-  [ InEb (Hash.hashFromPackedBytes bytes) blockNo slotNo
-  | (Leios.MkTxHash bytes, _size) <- toList (Leios.leiosEbTxs eb)
+  [ InEb (Hash.castHash txHash) blockNo slotNo
+  | (txHash, _size) <- Leios.endorserBlockReferences eb
   ]
 
 #endif
