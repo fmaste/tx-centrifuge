@@ -119,7 +119,7 @@ import Control.Concurrent.STM qualified as STM
 import Cardano.Benchmarking.TxCentrifuge.Chain qualified as Chain
 #ifdef LEIOS_PROTOTYPE
 import Cardano.Benchmarking.TxCentrifuge.NodeToNode.LeiosFetch qualified as LeiosFetch
-import LeiosDemoTypes qualified as Leios
+import Ouroboros.Consensus.Leios.Types qualified as Leios
 #endif
 
 --------------------------------------------------------------------------------
