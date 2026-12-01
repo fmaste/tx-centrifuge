@@ -1,0 +1,43 @@
+{
+  "initial_inputs": { "source": "test-funds" },
+  "input_sources": {
+    "test-funds": {
+      "type": "genesis_utxo_keys",
+      "params": {
+        "signing_keys_file": "/dev/null"
+      }
+    }
+  },
+  "builder": {
+    "type": "external",
+    "params": {
+      "command": [
+        "data/mint-via-cardano-cli.sh",
+        "--script-file", "data/LoopV3.plutus"
+      ],
+      "inputs_per_tx": 1,
+      "destination_signing_keys": [ "dest0.skey" ],
+      "response_timeout_seconds": 600
+    },
+    "recycle": { "type": "on_pull" }
+  },
+
+  "workloads": {
+    "mint-external": {
+      "rate_limit": {
+        "type": "token_bucket",
+        "scope": "shared",
+        "params": {
+          "tps": 20
+        }
+      },
+      "max_batch_size": 100,
+      "targets": {
+        "node-01": {
+          "addr": "127.0.0.1",
+          "port": 3001
+        }
+      }
+    }
+  }
+}

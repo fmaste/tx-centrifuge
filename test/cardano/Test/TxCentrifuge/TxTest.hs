@@ -21,11 +21,23 @@ module Test.TxCentrifuge.TxTest
 ----------
 -- base --
 ----------
+import Data.List (isInfixOf)
+import Data.List.NonEmpty qualified as NE
+import Data.Maybe (fromMaybe)
 import System.IO (hFlush, hPutStrLn, stderr)
+-----------------------
+-- base16-bytestring --
+-----------------------
+import Data.ByteString.Base16 qualified as Base16
+----------------
+-- bytestring --
+----------------
+import Data.ByteString.Char8 qualified as BS8
 -----------------
 -- cardano-api --
 -----------------
 import Cardano.Api qualified as Api
+import Cardano.Ledger.Core qualified as Ledger
 -------------------------
 -- cardano-ledger-core --
 -------------------------
@@ -50,6 +62,10 @@ import Cardano.Benchmarking.TxCentrifuge.Chain qualified as Chain
 import Cardano.Benchmarking.TxCentrifuge.Era (Era, era)
 import Cardano.Benchmarking.TxCentrifuge.Fund qualified as Fund
 import Cardano.Benchmarking.TxCentrifuge.TxAssembly qualified as TxAssembly
+import Cardano.Benchmarking.TxCentrifuge.TxAssembly.External
+  qualified as External
+import Cardano.Benchmarking.TxCentrifuge.TxAssembly.Value
+  qualified as Value
 
 --------------------------------------------------------------------------------
 
@@ -59,7 +75,7 @@ txTests = Tasty.testGroup "node"
       (signKey, addr) <- testSetup
       let fund = mkDummyFund signKey 0 10_000_000
           fee  = L.Coin 200_000
-      case TxAssembly.buildTx era [(signKey, addr)] [fund] 1 fee of
+      case Value.buildTx era [(signKey, addr)] [fund] 1 fee of
         Left err ->
           HUnit.assertFailure $ "buildTx failed: " ++ show err
         Right (tx, outFunds) -> do
@@ -83,7 +99,7 @@ txTests = Tasty.testGroup "node"
       let fund1 = mkDummyFund signKey 0 5_000_000
           fund2 = mkDummyFund signKey 1 5_000_000
           fee   = L.Coin 200_000
-      case TxAssembly.buildTx era [(signKey, addr)]
+      case Value.buildTx era [(signKey, addr)]
              [fund1, fund2] 3 fee of
         Left err ->
           HUnit.assertFailure $ "buildTx failed: " ++ show err
@@ -98,7 +114,7 @@ txTests = Tasty.testGroup "node"
       (signKey, addr) <- testSetup
       let fund = mkDummyFund signKey 0 100_000
           fee  = L.Coin 200_000
-      case TxAssembly.buildTx era [(signKey, addr)] [fund] 1 fee of
+      case Value.buildTx era [(signKey, addr)] [fund] 1 fee of
         Left _  -> pure () -- expected
         Right _ ->
           HUnit.assertFailure
@@ -107,7 +123,7 @@ txTests = Tasty.testGroup "node"
   , HUnit.testCase "buildTx: no input funds" $ do
       (signKey, addr) <- testSetup
       let fee = L.Coin 200_000
-      case TxAssembly.buildTx era [(signKey, addr)] [] 1 fee of
+      case Value.buildTx era [(signKey, addr)] [] 1 fee of
         Left _  -> pure () -- expected
         Right _ ->
           HUnit.assertFailure
@@ -117,11 +133,151 @@ txTests = Tasty.testGroup "node"
       (signKey, addr) <- testSetup
       let fund = mkDummyFund signKey 0 10_000_000
           fee  = L.Coin 200_000
-      case TxAssembly.buildTx era [(signKey, addr)] [fund] 0 fee of
+      case Value.buildTx era [(signKey, addr)] [fund] 0 fee of
         Left _  -> pure () -- expected
         Right _ ->
           HUnit.assertFailure
             "buildTx should fail with 0 outputs"
+
+    -- The external builder's derivation: what 'Main.hs' publishes beside a
+    -- helper's transaction (the consumed set, the recycled outputs) is read
+    -- back off the signed transaction by 'External.fromSignedTx', the helper
+    -- being the one builder that cannot be taken at its word. 'buildTx' is
+    -- ground truth here: it returns the funds it really consumed and created,
+    -- so the derivation is checked against them.
+  , HUnit.testCase "fromSignedTx: agrees with buildTx on a 2-in-3-out tx" $ do
+      (signKey, addr) <- testSetup
+      let fund1 = mkDummyFund signKey 0 5_000_000
+          fund2 = mkDummyFund signKey 1 5_000_000
+          fee   = L.Coin 200_000
+          destinations = [(signKey, addr)]
+      case Value.buildTx era destinations [fund1, fund2] 3 fee of
+        Left err ->
+          HUnit.assertFailure $ "buildTx failed: " ++ show err
+        Right (tx, outFunds) ->
+          case External.fromSignedTx destinations [fund1, fund2] tx of
+            Left err ->
+              HUnit.assertFailure $ "fromSignedTx failed: " ++ err
+            Right (consumed, outputs) -> do
+              -- Consumed is the offered funds, in offer order: this shape
+              -- spends them all.
+              map Fund.fundTxIn consumed
+                @?= map Fund.fundTxIn [fund1, fund2]
+              -- The derived outputs are buildTx's recycled funds: same
+              -- UTxO references, same values, same keys (by address).
+              map Fund.fundTxIn outputs @?= map Fund.fundTxIn outFunds
+              map Fund.fundLovelace outputs
+                @?= map Fund.fundLovelace outFunds
+
+  , HUnit.testCase "fromSignedTx: rejects an offered fund left unspent" $ do
+      (signKey, addr) <- testSetup
+      let spent    = mkDummyFund signKey 0 5_000_000
+          unspent  = mkDummyFund signKey 1 5_000_000
+          fee      = L.Coin 200_000
+          destinations = [(signKey, addr)]
+      case Value.buildTx era destinations [spent] 1 fee of
+        Left err ->
+          HUnit.assertFailure $ "buildTx failed: " ++ show err
+        Right (tx, _outFunds) ->
+          -- Offering a fund the transaction does not spend is the leak the
+          -- contract forbids: it would be handed to neither baAddPayload nor
+          -- baDropInputs.
+          case External.fromSignedTx destinations [spent, unspent] tx of
+            Left _  -> pure () -- expected
+            Right _ ->
+              HUnit.assertFailure
+                "fromSignedTx should reject an offered fund left unspent"
+
+  , HUnit.testCase "fromSignedTx: outputs to foreign addresses not recycled" $ do
+      (signKey, addr) <- testSetup
+      (otherKey, otherAddr) <- testSetup
+      let fund = mkDummyFund signKey 0 10_000_000
+          fee  = L.Coin 200_000
+      case Value.buildTx era [(signKey, addr)] [fund] 2 fee of
+        Left err ->
+          HUnit.assertFailure $ "buildTx failed: " ++ show err
+        Right (tx, _outFunds) ->
+          -- Derive with destinations that are NOT where the transaction
+          -- pays: every output is then one this process (claims it) cannot
+          -- spend, so none may be recycled.
+          case External.fromSignedTx [(otherKey, otherAddr)] [fund] tx of
+            Left err ->
+              HUnit.assertFailure $ "fromSignedTx failed: " ++ err
+            Right (consumed, outputs) -> do
+              length consumed @?= 1
+              length outputs @?= 0
+
+    -- The external plugin door, exercised with /bin/sh as the helper: the
+    -- protocol plumbing (the init line, a funds request, each of the response
+    -- shapes, and helper death) without any obscure transaction shape behind
+    -- it. Each sh script first consumes the init line, then answers (or not).
+  , HUnit.testCase "external plugin: drop response drops the batch" $ do
+      (signKey, _addr) <- testSetup
+      build <- mkExternalBuilder Nothing
+        "read init; read req; printf '{\"drop\":\"not today\"}\\n'" []
+      result <- build [mkDummyFund signKey 0 1_000_000]
+      case result of
+        Left (TxAssembly.DropBatch reason) -> reason @?= "not today"
+        Left (TxAssembly.Abort reason) ->
+          HUnit.assertFailure $ "expected DropBatch, got Abort: " ++ reason
+        Right _ ->
+          HUnit.assertFailure "expected DropBatch, got a transaction"
+
+  , HUnit.testCase "external plugin: tx round-trips through the helper" $ do
+      (signKey, addr) <- testSetup
+      let fund = mkDummyFund signKey 0 10_000_000
+      tx <- case Value.buildTx
+                   era [(signKey, addr)] [fund] 1 (L.Coin 200_000) of
+        Left err -> HUnit.assertFailure $ "buildTx failed: " ++ show err
+        Right (builtTx, _outFunds) -> pure builtTx
+      -- The helper echoes back a fixed, genuinely valid transaction, handed
+      -- to it as "$0" (sh -c's argv convention): enough to prove the
+      -- hex/CBOR decode path, the derivation, and that the loop gets the
+      -- same transaction out.
+      let hex = BS8.unpack (Base16.encode (Api.serialiseToCBOR tx))
+      build <- mkExternalBuilder Nothing
+        "read init; read req; printf '{\"tx_cbor_hex\":\"%s\"}\\n' \"$0\""
+        [hex]
+      result <- build [fund]
+      case result of
+        Left err ->
+          HUnit.assertFailure $ "build failed: " ++ show err
+        Right (tx', consumed, _outputs) -> do
+          Chain.builtFromTx tx' @?= Chain.builtFromTx tx
+          -- The derivation found the offered fund among the inputs.
+          map Fund.fundTxIn consumed @?= [Fund.fundTxIn fund]
+
+  , HUnit.testCase "external plugin: helper exit aborts the builder" $ do
+      (signKey, _addr) <- testSetup
+      -- The helper exits right after the init line, so the first request
+      -- meets a dead pipe (on the write or on the read, depending on timing),
+      -- and either way the loop must get an Abort, never a silent drop.
+      build <- mkExternalBuilder Nothing "read init" []
+      result <- build [mkDummyFund signKey 0 1_000_000]
+      case result of
+        Left (TxAssembly.Abort _) -> pure () -- expected
+        Left (TxAssembly.DropBatch reason) ->
+          HUnit.assertFailure $ "expected Abort, got DropBatch: " ++ reason
+        Right _ ->
+          HUnit.assertFailure "expected Abort, got a transaction"
+
+  , HUnit.testCase "external plugin: silence trips the watchdog" $ do
+      (signKey, _addr) <- testSetup
+      -- The helper stays alive but never answers: without the watchdog this
+      -- would block the builder thread forever, with nothing in
+      -- tx-centrifuge's own output to say why. The 1s bound keeps the test
+      -- quick; the sleep comfortably outlasts it.
+      build <- mkExternalBuilder (Just 1) "read init; read req; sleep 5" []
+      result <- build [mkDummyFund signKey 0 1_000_000]
+      case result of
+        Left (TxAssembly.Abort reason) ->
+          HUnit.assertBool
+            ("expected a timeout diagnosis, got: " ++ reason)
+            ("no response within" `isInfixOf` reason)
+        Left (TxAssembly.DropBatch reason) ->
+          HUnit.assertFailure $ "expected Abort, got DropBatch: " ++ reason
+        Right _ ->
+          HUnit.assertFailure "expected Abort, got a transaction"
 
   , HUnit.testCase
       "buildTx: signing throughput (single-threaded)" $ do
@@ -159,13 +315,45 @@ txTests = Tasty.testGroup "node"
         (tps > 1000)
   ]
   where
+    -- Spawn the external builder with /bin/sh as the helper, straight from
+    -- typed parameters — the library is callable without JSON, which is
+    -- also what keeps these tests free of config plumbing. The script gets
+    -- any extra arguments as "$0", "$1", ... (sh -c's argv convention). The
+    -- destination is a fresh test key; these tests never pay to it. The
+    -- 'Maybe Int' is a response_timeout_seconds override (the watchdog test
+    -- shortens it so the suite does not sit out the 30s default).
+    -- Only the work half is ever exercised here: these tests drive the wire
+    -- protocol, not the lines 'External.mk' announces alongside it.
+    mkExternalBuilder :: Maybe Int -> String -> [String] -> IO TxAssembly.Builder
+    mkExternalBuilder maybeTimeout script scriptArgs = do
+      (signKey, addr) <- testSetup
+      let spec = TxAssembly.BuilderSpec
+            { TxAssembly.specInputsPerTx  = 1
+            , TxAssembly.specDestinations = NE.singleton (signKey, addr)
+            }
+      External.mk spec External.Params
+        { External.command                = ["sh", "-c", script] ++ scriptArgs
+        , External.responseTimeoutSeconds = fromMaybe 30 maybeTimeout
+          -- The chain facts the init line carries. These tests drive the
+          -- protocol, not a chain, so the network is a throwaway testnet and
+          -- the parameters are the ledger's defaults; the helpers under test
+          -- read the init line and discard it.
+        , External.networkId              = Api.Testnet (Api.NetworkMagic 42)
+        , External.nodeConfigFile         = "/dev/null"
+        , External.protocolParams         =
+            Api.LedgerProtocolParameters Ledger.emptyPParams
+        }
+        >>= either
+          (HUnit.assertFailure . ("External.mk failed: " ++))
+          (pure . snd)
+
     -- Build N txs sequentially, recycling the first output each time.
     go :: Int -> Fund.Fund
        -> Api.AddressInEra Era
        -> Api.SigningKey Api.PaymentKey -> L.Coin -> IO ()
     go 0 _ _ _ _ = pure ()
     go remaining fund addr signKey fee =
-      case TxAssembly.buildTx era [(signKey, addr)] [fund] 1 fee of
+      case Value.buildTx era [(signKey, addr)] [fund] 1 fee of
         Left err ->
           error $ "throughput test: buildTx failed at iteration "
             ++ show remaining ++ ": " ++ show err
@@ -177,7 +365,7 @@ txTests = Tasty.testGroup "node"
 --------------------------------------------------------------------------------
 
 -- | Create the common test fixtures: a fresh signing key and its address.
--- 'TxAssembly.buildTx' takes no protocol parameters yet (see the TODO there),
+-- 'Value.buildTx' takes no protocol parameters yet (see the TODO there),
 -- so none are loaded here.
 testSetup
   :: IO ( Api.SigningKey Api.PaymentKey

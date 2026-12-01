@@ -17,12 +17,17 @@ license-files:    LICENSE
 build-type:       Simple
 
 extra-doc-files:  README.md
+                  lib/cardano/Cardano/Benchmarking/TxCentrifuge/TxAssembly/README.md
 data-files:       data/config-shared-10.json
                   data/config-shared-100k.json
                   data/config-per-target-0_2.json
                   data/config-per-target-2k.json
                   data/config-per-target-200.json
                   data/config-multi-group.json
+                  data/config-mint-loop.json
+                  data/config-mint-external.json
+                  data/mint-via-cardano-cli.sh
+                  data/LoopV3.plutus
                   data/config-shared-inputs.json
 
 --------------------------------------------------------------------------------
@@ -106,7 +111,6 @@ executable tx-centrifuge
                     , async
                     , bytestring
                     , cardano-api
-                    , cardano-ledger-core
                     , cardano-node
                     , containers
                     , network
@@ -168,8 +172,12 @@ library cardano
                       Cardano.Benchmarking.TxCentrifuge.NodeToNode.KeepAlive
                       Cardano.Benchmarking.TxCentrifuge.NodeToNode.TxIdSync
                       Cardano.Benchmarking.TxCentrifuge.NodeToNode.TxSubmission
+                      Cardano.Benchmarking.TxCentrifuge.ProtocolParams
                       Cardano.Benchmarking.TxCentrifuge.Tracing
                       Cardano.Benchmarking.TxCentrifuge.TxAssembly
+                      Cardano.Benchmarking.TxCentrifuge.TxAssembly.External
+                      Cardano.Benchmarking.TxCentrifuge.TxAssembly.Mint
+                      Cardano.Benchmarking.TxCentrifuge.TxAssembly.Value
   build-depends:      base >=4.12 && <5
                     , aeson
                     , base16-bytestring
@@ -177,12 +185,23 @@ library cardano
                     , cardano-api
                     , cardano-crypto-class
                     , cardano-diffusion
+                    -- The Alonzo genesis's `extraConfig` cost models, which
+                    -- `ProtocolParams.hs` injects into the folded parameters the
+                    -- way the node does (`AlonzoExtraConfig` / `aecCostModels`).
+                    , cardano-ledger-alonzo
                     , cardano-ledger-api
                     , cardano-ledger-binary
                     , cardano-ledger-core
                     , containers
                     , contra-tracer
                     , io-classes:{io-classes, strict-stm}
+                    -- The mint builder reads three protocol-parameter fields
+                    -- (maxTxExecutionUnits, executionUnitPrices,
+                    -- collateralPercentage) through the lenses
+                    -- cardano-ledger-api exposes, which need an operator to
+                    -- apply. The whole dependency is that one operator; the
+                    -- ledger already pulls microlens in.
+                    , microlens
                     , network
                     , network-mux
                     , ouroboros-consensus:{ouroboros-consensus, cardano, diffusion}
@@ -191,6 +210,9 @@ library cardano
                     -- branch is named and no upper bound is given, see that
                     -- flag's comment above.
                     , ouroboros-network:{ouroboros-network, api, framework, protocols} >=1.1
+                    -- The "external" builder plugin spawns and talks to the
+                    -- operator's helper process.
+                    , process
                     , random
                     , serialise
                     -- avoid stm-2.5.2 https://github.com/haskell/stm/issues/76
@@ -278,6 +300,8 @@ test-suite cardano-test
   main-is:            Main.hs
   other-modules:      Test.TxCentrifuge.TxTest
   build-depends:      base >=4.12 && <5
+                    , base16-bytestring
+                    , bytestring
                     , cardano-api
                     , cardano-ledger-core
                     , clock

@@ -1,18 +1,31 @@
 {-# LANGUAGE ImportQualifiedPost #-}
-{-# LANGUAGE ScopedTypeVariables #-}
-
--- "cardano-api" 11 deprecates `createTransactionBody`, `TxBodyContent` and
--- `defaultTxBodyContent` in favour of "Cardano.Api.Experimental.Tx". This
--- package stays on the stable API so the same source builds against
--- "cardano-node" 10.7.1 through 11.1.1, also the node compiles local packages
--- with `-Werror` so the warning has to go.
-{-# OPTIONS_GHC -Wno-deprecations #-}
 
 --------------------------------------------------------------------------------
 
+-- | The surface every builder type presents to whatever drives it, and the
+-- parent of the modules that implement them. Deliberately neutral ground: the
+-- built-in @\"value\"@ ("Cardano.Benchmarking.TxCentrifuge.TxAssembly.Value")
+-- and @\"mint\"@ ("Cardano.Benchmarking.TxCentrifuge.TxAssembly.Mint")
+-- builders and the @\"external\"@ plugin door
+-- ("Cardano.Benchmarking.TxCentrifuge.TxAssembly.External") each import this
+-- one and none of them import each other, so the builtins stay clear of the
+-- plugin machinery and a configuration's @\"type\"@ maps one-to-one onto
+-- those module names.
+--
+-- Making a builder and running it are two steps: each module's @mk@ takes a
+-- 'BuilderSpec' and its own typed @Params@, validates, does its once-only
+-- setup, and answers with a 'Builder' plus any lines worth telling the
+-- operator (the mint builder's policy id, say), which the caller prints.
+-- Turning a configuration into those records is the caller's job — no
+-- configuration format reaches this layer, though domain /data/ JSON (fund
+-- files, the external builder's wire protocol, @PParams@) is a different
+-- matter and stays where it belongs.
 module Cardano.Benchmarking.TxCentrifuge.TxAssembly
-  ( buildTx
-  , BuildError (..)
+  ( -- * What every builder is asked for.
+    BuilderSpec (..)
+    -- * The surface a builder presents.
+  , BuilderError (..)
+  , Builder
   ) where
 
 --------------------------------------------------------------------------------
@@ -20,208 +33,100 @@ module Cardano.Benchmarking.TxCentrifuge.TxAssembly
 ----------
 -- base --
 ----------
-import Data.Function ((&))
-import Data.List (nubBy)
+import Data.List.NonEmpty qualified as NE
 import Numeric.Natural (Natural)
 -----------------
 -- cardano-api --
 -----------------
 import Cardano.Api qualified as Api
--------------------------
--- cardano-ledger-core --
--------------------------
-import Cardano.Ledger.Coin qualified as L
 -------------------
 -- tx-centrifuge --
 -------------------
-import Cardano.Benchmarking.TxCentrifuge.Fund ( Fund(..) )
+import Cardano.Benchmarking.TxCentrifuge.Era (Era)
+import Cardano.Benchmarking.TxCentrifuge.Fund qualified as Fund
 
 --------------------------------------------------------------------------------
+-- What every builder is asked for.
+--------------------------------------------------------------------------------
 
--- | Why 'buildTx' could not produce a transaction. The caller uses the
--- distinction to decide whether to recover or fail. 'InsufficientValue' is a
--- per-batch condition (these particular inputs are too small), so dropping the
--- batch and trying the next is correct. 'InvalidInput' (a bad argument) and
--- 'LedgerFailure' (an opaque ledger rejection) do not depend on the inputs, so
--- they are constant across batches and must surface loudly instead of retried.
-data BuildError
-  = -- | The function was called with invalid arguments: no input funds, zero
-    -- outputs, or a negative fee. Precondition violations known immediately
-    -- from the arguments (and guarded upstream in 'interpretBuilder'), so
-    -- reaching one is a caller or config bug, not a recoverable per-batch
-    -- condition.
-    InvalidInput !String
-  | -- | The input funds cannot cover the fee plus one valid (non-zero) output
-    -- each: the change is at or below zero, or too small to split into
-    -- @numOutputs@ outputs. A per-batch condition that depends on the specific
-    -- inputs, so the caller can drop this batch and try the next.
-    InsufficientValue !String
-  | -- | The ledger rejected the transaction in 'Api.createTransactionBody'.
-    -- Internal to cardano-api and opaque to us, and constant across batches for
-    -- our fixed tx shape, so it must surface loudly rather than be retried.
-    LedgerFailure !String
+-- | The part of a builder's configuration that means the same thing whatever
+-- its type: how much to pull, and where the result has to be payable. Settled
+-- once by the caller instead of being declared, checked and echoed back by
+-- each builder in turn, so no two can disagree about what they are.
+--
+-- A builder's own @Params@ carries only what is genuinely its own (a fee, a
+-- script, a helper's argv, etc).
+data BuilderSpec = BuilderSpec
+  { -- | How many funds to offer per transaction. At least one, which the
+    -- caller establishes as it does every other bound its configuration
+    -- carries. A builder that cannot work with the number fails in its @mk@
+    -- rather than substituting another.
+    specInputsPerTx :: !Natural
+    -- | Where recyclable outputs are paid. An output's address is matched
+    -- against these to decide whether it can be spent again, so a builder
+    -- answering with anything else would mis-key the funds it hands back.
+    -- 'NE.NonEmpty' so that a builder singling the first one out (the mint
+    -- builder keeps a UTxO of its own at that address) takes it totally,
+    -- rather than trusting an emptiness test made somewhere else.
+  , specDestinations
+      :: !(NE.NonEmpty (Api.SigningKey Api.PaymentKey, Api.AddressInEra Era))
+  }
+
+--------------------------------------------------------------------------------
+-- The surface a builder presents.
+--------------------------------------------------------------------------------
+
+-- | Why a 'Builder' could not produce a transaction. Two constructors rather
+-- than a message because the difference is the one thing a caller has to act
+-- on: try the next batch, or stop. It is the same split
+-- 'Cardano.Benchmarking.TxCentrifuge.TxAssembly.Value.BuildError' makes for the
+-- value engine, reduced to those two outcomes.
+data BuilderError
+  = -- | A condition that depends on these particular inputs: dust that cannot
+    -- cover the fee, change that would fall below the minimum-UTxO. The batch
+    -- is abandoned whole (never partly) and the run carries on with the next
+    -- one.
+    DropBatch !String
+  | -- | A condition constant across batches: a bad argument, a ledger rejection
+    -- of the fixed transaction shape, a dead helper. Dropping and retrying
+    -- would spin forever on every batch alike, so the run is expected to end
+    -- instead.
+    Abort !String
   deriving Show
 
--- | Build and sign a transaction consuming the given funds and producing
--- @numOutputs@ outputs, distributed round-robin over the destinations: output
--- @i@ pays to destination @i \`mod\` n@, where @n@ is the number of
--- destinations given, and its recycled fund is keyed with that destination's
--- signing key. Returns the signed transaction and the recycled funds (one per
--- output).
+-- | A builder itself, resolved and ready to run: one offered batch in, one
+-- transaction out. Called once per transaction, with the funds that were
+-- pulled for it.
 --
--- No identifiers: a transaction's id and hash are derived from the transaction
--- by @Chain.builtFromTx@, and which encoding the hash is taken over is the
--- chain's business, not this builder's.
+-- Each of the three values it answers with carries a rule a caller cannot check
+-- for itself:
 --
--- Signing keys are extracted from the input funds. If inputs belong to
--- different keys, all unique keys are used as witnesses. Multiple destinations
--- make multi-witness batches possible after recycling, but do not guarantee
--- them: a batch's witness count is the number of distinct keys among the inputs
--- it happens to draw, which depends on queue order. Note the index restarts
--- every transaction, so with @numOutputs < n@ the tail destinations are never
--- used. A single destination always collapses recycled batches to one witness.
+-- * the signed transaction, for submission;
+-- * the __consumed__ funds: which of the /offered/ ones it spent. Every
+--   offered fund must be accounted for — a batch is built from or dropped as
+--   a whole, so a fund in neither set leaks out of the recycling loop and is
+--   lost for the run. Sweep dust in, as the value builder does, rather than
+--   filtering it out. A transaction may spend /more/ than was offered — the
+--   mint builder also spends a UTxO it keeps for itself — and those extras
+--   never appear here;
+-- * the __output__ funds that can be spent again. Only outputs paying one of
+--   'specDestinations' belong here, keyed with that destination's signing
+--   key: an output nothing holds a key for would be taken from the queue like
+--   any other fund and turned into an unspendable transaction.
 --
--- Era-generic: the caller passes the target 'Api.ShelleyBasedEra', so the same
--- code builds transactions in any Shelley-based era.
--- No Plutus, no metadata, fixed fee.
-buildTx
-  -- The witness alone, no class: every era-indexed call below takes it. The
-  -- 'forall' is for the where clause's annotations, not for a constraint.
-  -- | Target era (also fixes the address and output transaction types).
-  :: forall era. Api.ShelleyBasedEra era
-  -- | Destinations for outputs: signing key and its address (which embeds
-  -- the network identifier). Must be non-empty.
-  -> [(Api.SigningKey Api.PaymentKey, Api.AddressInEra era)]
-  -- | Input funds.
-  -> [Fund]
-  -- | Number of outputs.
-  -> Natural
-  -- | Fee.
-  -> L.Coin
-  -> Either BuildError (Api.Tx era, [Fund])
-buildTx sbe destinations inFunds numOutputs fee
-  | null destinations = Left (InvalidInput "no destinations")
-  | null inFunds      = Left (InvalidInput "no input funds")
-  | numOutputs  == 0  = Left (InvalidInput "outputs_per_tx must be >= 1")
-  | feeLovelace  < 0  = Left (InvalidInput "fee must be >= 0")
-  | changeTotal <= 0  = Left $ InsufficientValue $
-      "total inputs (" ++ show totalIn ++ " lovelace) do not cover fee ("
-      ++ show feeLovelace ++ " lovelace)"
-    -- Guard against outputs that would be below the Cardano minimum UTxO
-    -- value. We cannot check the actual protocol-parameter minimum here (it
-    -- depends on the serialised output size and the current coinsPerUTxOByte),
-    -- but we can catch the obviously-invalid case where integer division
-    -- produces zero-value or negative outputs. A real minimum UTxO check should
-    -- be added once the protocol parameters are threaded through to this
-    -- function.
-  | minOutputLovelace <= 0 = Left $ InsufficientValue $
-      show numOutputs ++ " outputs from " ++ show changeTotal
-      ++ " lovelace change yields " ++ show minOutputLovelace
-      ++ " lovelace per output"
-  | otherwise =
-      let maybeTxBody = Api.createTransactionBody sbe txBodyContent
-      in case maybeTxBody of
-        Left err ->
-          Left (LedgerFailure ("createTransactionBody: " ++ show err))
-        Right txBody ->
-          let signedTx = Api.signShelleyTransaction
-                           sbe
-                           txBody
-                           (map Api.WitnessPaymentKey uniqueKeys)
-              txId = Api.getTxId txBody
-              outFunds = [ Fund { fundTxIn     = Api.TxIn txId (Api.TxIx ix)
-                                , fundLovelace = amt
-                                , fundSignKey  = fst (destinationFor ix)
-                                }
-                         | (ix, amt) <- zip [0..] outAmounts
-                         ]
-          in Right (signedTx, outFunds)
-  where
+-- The built-in builders constructed the transaction, so they report what they
+-- already know. The external builder cannot be trusted to, and derives all
+-- three from the signed transaction itself (@fromSignedTx@ in the External
+-- module) — which is why nothing a helper claims is part of that protocol.
+--
+-- 'IO' not because it touches a chain, since nothing here asks a node
+-- anything, but because an implementation may close over private state (the
+-- mint builder tracks its own UTxO between transactions) or a helper process
+-- (the external builder's pipes).
+-- That state is established once, when the builder is made, which is why
+-- making one and running it are two steps. A 'Builder' is called from its own
+-- builder's thread alone, so nothing has to synchronise.
+type Builder
+  =  [Fund.Fund]
+  -> IO (Either BuilderError (Api.Tx Era, [Fund.Fund], [Fund.Fund]))
 
-    totalIn :: Integer
-    totalIn = sum (map fundLovelace inFunds)
-
-    feeLovelace :: Integer
-    feeLovelace = let L.Coin c = fee in c
-
-    changeTotal :: Integer
-    changeTotal = totalIn - feeLovelace
-
-    -- Minimum per-output lovelace amount (used for the zero-value guard above).
-    minOutputLovelace :: Integer
-    minOutputLovelace = changeTotal `div` fromIntegral numOutputs
-
-    -- Split change evenly; first output absorbs the remainder.
-    outAmounts :: [Integer]
-    outAmounts =
-      let base = changeTotal `div` fromIntegral numOutputs
-          remainder = changeTotal `mod` fromIntegral numOutputs
-      in (base + remainder) : replicate (fromIntegral numOutputs - 1) base
-
-    -- Destination for output index i (round-robin).
-    destinationFor
-      :: Integral i
-      => i -> (Api.SigningKey Api.PaymentKey, Api.AddressInEra era)
-    destinationFor ix =
-      destinations !! (fromIntegral ix `mod` length destinations)
-
-    -- Unique signing keys from input funds (deduplicated by verification key
-    -- hash). Steady-state witness count equals the number of distinct
-    -- destination keys among the consumed inputs: with a single destination
-    -- all recycled inputs share one key (1 witness instead of N, e.g. 270 vs
-    -- 371 bytes for 2-in/2-out); with round-robin destinations it depends on
-    -- which funds the batch drew (mixed keys typically, but nothing enforces
-    -- the interleave).
-    uniqueKeys :: [Api.SigningKey Api.PaymentKey]
-    uniqueKeys = nubBy sameKey (map fundSignKey inFunds)
-      where
-        sameKey
-          :: Api.SigningKey Api.PaymentKey
-          -> Api.SigningKey Api.PaymentKey
-          -> Bool
-        sameKey a b = Api.verificationKeyHash (Api.getVerificationKey a)
-                   == Api.verificationKeyHash (Api.getVerificationKey b)
-
-    txIns
-      :: [ ( Api.TxIn
-           , Api.BuildTxWith Api.BuildTx
-               (Api.Witness Api.WitCtxTxIn era)
-           )
-         ]
-    txIns = map
-      (\f ->
-        ( fundTxIn f
-        , Api.BuildTxWith
-            (Api.KeyWitness Api.KeyWitnessForSpending)
-        )
-      ) inFunds
-
-    mkTxOut :: Api.AddressInEra era -> Integer -> Api.TxOut Api.CtxTx era
-    mkTxOut destAddr lovelace = Api.TxOut
-      destAddr
-      (Api.lovelaceToTxOutValue sbe (Api.Coin lovelace))
-      Api.TxOutDatumNone
-      Api.ReferenceScriptNone
-
-    txBodyContent :: Api.TxBodyContent Api.BuildTx era
-    txBodyContent = Api.defaultTxBodyContent sbe
-      & Api.setTxIns txIns
-      & Api.setTxInsCollateral Api.TxInsCollateralNone
-      & Api.setTxOuts
-          (zipWith
-            (\ix amt -> mkTxOut (snd (destinationFor (ix :: Int))) amt)
-            [0..] outAmounts
-          )
-      & Api.setTxFee
-          ( Api.TxFeeExplicit
-              sbe
-              (Api.Coin feeLovelace)
-          )
-      & Api.setTxValidityLowerBound Api.TxValidityNoLowerBound
-      & Api.setTxValidityUpperBound
-          ( Api.defaultTxValidityUpperBound sbe )
-      & Api.setTxMetadata Api.TxMetadataNone
-      -- We are using an explicit fee!
-      -- Using `Nothing` instead of `ledgerPP :: Api.LedgerProtocolParameters era`.
-      -- TODO: Will need something else for plutus scripts!
-      & Api.setTxProtocolParams (Api.BuildTxWith Nothing)
