@@ -7,12 +7,6 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE NumericUnderscores #-}
 
--- "cardano-api" 11 deprecates `Api.getTxBody` in favour of `UnsignedTx` from
--- "Cardano.Api.Experimental". This package stays on the stable API so the same
--- source builds against "cardano-node" 10.7.1 through 11.1.1, also the node
--- compiles local packages with `-Werror` so the warning has to go.
-{-# OPTIONS_GHC -Wno-deprecations #-}
-
 --------------------------------------------------------------------------------
 
 module Main (main) where
@@ -27,6 +21,7 @@ import Control.Exception (catch, finally)
 import Control.Monad (foldM, forM_, forever, when)
 import Data.Bifunctor (first)
 import Data.List (sortOn)
+import Data.List.NonEmpty qualified as NE
 import Data.Maybe (fromMaybe)
 import Data.Monoid (Last(..))
 import GHC.Conc.Sync (threadLabel)
@@ -53,10 +48,6 @@ import Data.ByteString.Char8 qualified as BS8
 -- cardano-api --
 -----------------
 import Cardano.Api qualified as Api
--------------------------
--- cardano-ledger-core --
--------------------------
-import Cardano.Ledger.Coin qualified as L
 ------------------
 -- cardano-node --
 ------------------
@@ -73,8 +64,15 @@ import Cardano.Node.Protocol.Cardano (mkSomeConsensusProtocolCardano)
 import Cardano.Node.Protocol.Types (SomeConsensusProtocol(..))
 import Cardano.Node.Types
   ( ConfigYamlFilePath(..)
+  , GenesisFile(..)
   , KESSource(..)
+  , NodeAlonzoProtocolConfiguration(..)
+  , NodeConwayProtocolConfiguration(..)
+#ifdef LEIOS_PROTOTYPE
+  , NodeDijkstraProtocolConfiguration(..)
+#endif
   , NodeProtocolConfiguration(..)
+  , NodeShelleyProtocolConfiguration(..)
   , ProtocolFilepaths(..)
   )
 ----------------
@@ -119,7 +117,7 @@ import PullFiction.WorkloadRunner (runWorkload)
 -- tx-centrifuge:cardano --
 ---------------------------
 import Cardano.Benchmarking.TxCentrifuge.Chain qualified as Chain
-import Cardano.Benchmarking.TxCentrifuge.Era (Era, era)
+import Cardano.Benchmarking.TxCentrifuge.Era (Era)
 import Cardano.Benchmarking.TxCentrifuge.NodeToClient qualified as N2C
 import Cardano.Benchmarking.TxCentrifuge.NodeToClient.TxIdSync
   qualified as TxIdSyncN2C
@@ -131,8 +129,13 @@ import Cardano.Benchmarking.TxCentrifuge.NodeToNode.TxIdSync
 import Cardano.Benchmarking.TxCentrifuge.NodeToNode.TxSubmission
   qualified as TxSubmission
 import Cardano.Benchmarking.TxCentrifuge.Fund qualified as Fund
+import Cardano.Benchmarking.TxCentrifuge.ProtocolParams
+  qualified as ProtocolParams
 import Cardano.Benchmarking.TxCentrifuge.Tracing qualified as Tracing
 import Cardano.Benchmarking.TxCentrifuge.TxAssembly qualified as TxAssembly
+import Cardano.Benchmarking.TxCentrifuge.TxAssembly.External qualified as External
+import Cardano.Benchmarking.TxCentrifuge.TxAssembly.Mint qualified as Mint
+import Cardano.Benchmarking.TxCentrifuge.TxAssembly.Value qualified as Value
 -----------------------------------
 -- tx-centrifuge:cardano-tracing --
 -----------------------------------
@@ -174,6 +177,8 @@ main' = do
     , codecConfig
     , networkId
     , networkMagic
+    , nodeConfigPath
+    , genesisProtocolParams
     , tracers
     ) <- loadConfig
 
@@ -211,63 +216,69 @@ main' = do
           (a:_) -> pure a
 
   -- Builder factory passed to 'Runtime.resolve'. Returns a 'BuilderHandle'.
-  -- Receives builder's zero-based index and name and the opaque builder config.
+  -- Receives builder's zero-based index and name and the opaque builder
+  -- config, which 'interpretBuilder' turns into a running builder (that is
+  -- where the config's JSON stays; the builder modules take plain typed
+  -- parameters). The builder owns the transaction shape; this loop owns the
+  -- engine side, which is the same for every shape.
   let mkBuilder builderIndex builderName rawBuilder = do
-        -- Interpret the opaque builder config into a concrete builder, with its
-        -- destination signing key and address already resolved.
-        builder <- interpretBuilder networkId builderIndex rawBuilder
+        -- Interpretation runs now: files read, processes spawned and
+        -- invariants checked, so a bad builder config dies at startup.
+        (spec, announce, build) <- interpretBuilder
+          networkId genesisProtocolParams nodeConfigPath
+          builderIndex builderName rawBuilder
         -- Announce the destination addresses so an operator knows which
-        -- addresses to fund and can inspect their UTxOs. One line per builder.
+        -- addresses to fund and can inspect their UTxOs, then whatever else
+        -- the builder wants known (the mint builder's policy id, token UTxO
+        -- and declared execution units). One line each, per builder.
         hPutStrLn stderr $
           "Builder " ++ builderName ++ ": destination addresses "
           ++ Text.unpack
                (Text.intercalate
                  ", "
-                 (map (Api.serialiseAddress . snd) (destinations builder))
+                 (map (Api.serialiseAddress . snd)
+                   (NE.toList (TxAssembly.specDestinations spec)))
                )
-        -- This builder owns its loop: it pulls a fixed 'inputsPerTx' batch,
-        -- builds a transaction, and either publishes it or, when the batch is
-        -- unbuildable (an all-dust batch whose input value does not cover the
-        -- fee), drops it and stays up. The engine hands over 'api', a sealed
-        -- window onto this builder's pipe and recycler.
+        forM_ announce $ \line ->
+          hPutStrLn stderr $ "Builder " ++ builderName ++ ": " ++ line
+        -- This builder owns its loop: it pulls a fixed 'specInputsPerTx'
+        -- batch, has the builder make a transaction, and either publishes it
+        -- or, when the batch is unbuildable (an all-dust batch whose input
+        -- value does not cover the fee), drops it and stays up. The engine
+        -- hands over 'api', a sealed window onto this builder's pipe and
+        -- recycler.
         pure $ Runtime.BuilderHandle $ \api -> forever $ do
-          inputFunds <- Runtime.baTakeInputs api (inputsPerTx builder)
-          let buildTxAns = TxAssembly.buildTx
-                             era
-                             (destinations builder)
-                             inputFunds (outputsPerTx builder)
-                             (L.Coin (fee builder))
-          case buildTxAns of
-            -- A per-batch value failure: these particular inputs cannot cover
-            -- the fee plus one valid output each (the only 'buildTx' failure
-            -- that depends on the inputs). Abandon the batch via 'baDropInputs'
-            -- (the engine neither recycles nor enqueues it), then emit the
-            -- TxCentrifuge.Builder.InputsDropped trace. Action first, then the
-            -- trace, as everywhere else.
+          inputFunds <-
+            Runtime.baTakeInputs api (TxAssembly.specInputsPerTx spec)
+          result <- build inputFunds
+          case result of
+            -- A per-batch failure: these particular inputs cannot make a
+            -- transaction (the only builder failure that depends on the
+            -- inputs). Abandon the batch via 'baDropInputs' (the engine
+            -- neither recycles nor enqueues it), then emit the
+            -- TxCentrifuge.Builder.InputsDropped trace. Action first, then
+            -- the trace, as everywhere else.
             --
-            -- Whole-batch, not per-input, on purpose: 'buildTx' sums ALL
-            -- inputs, so a batch fails only when they are COLLECTIVELY worth at
-            -- most the fee. A small input among good ones is summed in and
-            -- spent, never dropped. Filtering out every input with value <= fee
-            -- would instead discard dust that is productively swept into a tx
-            -- today.
-            Left (TxAssembly.InsufficientValue reason) -> do
+            -- Whole-batch, not per-input, on purpose: a builder sums ALL
+            -- inputs, so a batch fails only when they are COLLECTIVELY worth
+            -- at most the fee. A small input among good ones is summed in and
+            -- spent, never dropped. Filtering out every input with value <=
+            -- fee would instead discard dust that is productively swept into
+            -- a tx today.
+            Left (TxAssembly.DropBatch reason) -> do
               Runtime.baDropInputs api inputFunds
               Tracing.traceWith
                 (Tracing.trBuilder tracers)
                 (Tracing.BuilderInputsDropped builderName inputFunds reason)
-            -- The remaining failures do not depend on the batch, so every batch
-            -- would hit them and dropping would spin forever: fail loudly.
-            -- 'InvalidInput' is a bad builder argument (already guarded in
-            -- 'interpretBuilder', so defensive here). 'LedgerFailure' is an
-            -- opaque cardano-api construction error.
-            Left (TxAssembly.InvalidInput reason) ->
-              die $ "TxAssembly.buildTx: invalid builder parameters: " ++ reason
-            Left (TxAssembly.LedgerFailure reason) ->
-              die $ "TxAssembly.buildTx: ledger construction failed: " ++ reason
-            Right (tx, outputFunds) -> do
-              -- The `TxRef` with both identifiers, the "txId" and the "txHash"
-              -- over the chain's encoding, 'Chain.builtFromTx''s business.
+            -- Everything else is constant across batches, so every batch
+            -- would hit it and dropping would spin forever: fail loudly.
+            Left (TxAssembly.Abort reason) ->
+              die $ "Builder " ++ builderName ++ ": " ++ reason
+            Right (tx, consumed, outputFunds) -> do
+              -- The `TxRef` with both identifiers, the "txId" and the
+              -- "txHash" over the chain's encoding, 'Chain.builtFromTx''s
+              -- business, derived here so every builder type is keyed the
+              -- same way.
               let txRef = Chain.builtFromTx tx
               -- Trace the newly built transaction
               -- (TxCentrifuge.Builder.NewTx), purely a construction event, no
@@ -277,10 +288,10 @@ main' = do
                 (Tracing.BuilderNewTx
                   builderName txRef
                   -- The destination addresses.
-                  (map snd (destinations builder))
-                  inputFunds outputFunds
+                  (map snd (NE.toList (TxAssembly.specDestinations spec)))
+                  consumed outputFunds
                 )
-              Runtime.baAddPayload api txRef tx inputFunds outputFunds
+              Runtime.baAddPayload api txRef tx consumed outputFunds
 
   -- Pipe-events factory passed to 'Runtime.resolve'. Returns a 'PipeHandle'
   -- Given builder's zero-based index, builder name and input queue name create
@@ -308,7 +319,7 @@ main' = do
   -- configured a "recovery" (carrying the observer whose orphan events trigger
   -- it and the input source that rebuilds the queued inputs), build the
   -- recovery action the forwarder runs on an orphan: query the UTxOs currently
-  -- at the builder's destination address through the source's socket, whose
+  -- at the builder's destination addresses through the source's socket, whose
   -- result reseeds the builder's input queue (the recycler applies it via its
   -- reset, which drops the stale queued inputs and the stale queued payloads
   -- first). The source is independent of the observer, which stays a shared
@@ -344,14 +355,33 @@ main' = do
                     ++ show sourceName ++ " is a static file and cannot"
                     ++ " rebuild inputs after a reset, use a \"utxo_query\""
                     ++ " source"
-                builder <- interpretBuilder
-                             networkId builderIndex (Validated.builder wl)
+                -- Only the destinations are needed here, and every builder
+                -- type names them by the same two fields, so they are read off
+                -- the opaque params directly: running the whole
+                -- 'interpretBuilder' would read its files and spawn its
+                -- processes a second time. The index is the recycler's, which
+                -- is the same number as the builder's — both pools enumerate
+                -- the same workload map in ascending order (see
+                -- 'resolveRecyclers' and 'resolveBuilders') — and it only
+                -- matters at all when no destination key is configured, since
+                -- it seeds the built-in one.
+                (maybeDestPath, maybeDestPaths) <-
+                  case Aeson.Types.parseEither
+                         (Aeson.withObject "BuilderParams" $ \o ->
+                            (,) <$> o .:? "destination_signing_key"
+                                <*> o .:? "destination_signing_keys")
+                         (Raw.builderParams (Validated.builder wl)) of
+                    Left err -> die $
+                      "Builder " ++ builderName ++ ": builder params: " ++ err
+                    Right fields -> pure fields
+                dests <- NE.toList <$> resolveDestinationKeys
+                           networkId builderIndex builderName
+                           maybeDestPath maybeDestPaths
                 -- Startup probe: only connectivity matters, an empty result is
                 -- fine (the address fills up as this builder's transactions
                 -- confirm).
                 eProbe <- Fund.discoverFundsAtAddresses
-                            networkId socketPath
-                            (destinations builder)
+                            networkId socketPath dests
                 case eProbe of
                   Left err -> die $
                     "Builder " ++ builderName ++ ": recovery socket ("
@@ -360,8 +390,7 @@ main' = do
                 pure $ Just $
                   let attempt = do
                         eFunds <- Fund.discoverFundsAtAddresses
-                                    networkId socketPath
-                                    (destinations builder)
+                                    networkId socketPath dests
                         case eFunds of
                           Left err -> do
                             hPutStrLn stderr $
@@ -707,70 +736,289 @@ newtype InitialFunds = InitialFunds (Runtime.InputFold Fund.Fund)
 -- Builder interpretation.
 --------------------------------------------------------------------------------
 
--- | Interpreted "value" builder configuration with defaults applied.
-data ValueBuilder
-  = ValueBuilder
-    { inputsPerTx           :: !Natural
-    , outputsPerTx          :: !Natural
-    , fee                   :: !Integer
-      -- | Non-empty. Output i pays to destination (i mod n), n being the length
-      -- of this list, and its recycled fund keeps that key: multiple
-      -- destinations let steady-state batches mix keys and stay multi-witness
-      -- (typical, not guaranteed; the count follows the keys a batch happens to
-      -- draw, see 'TxAssembly.buildTx').
-    , destinations :: ![(Api.SigningKey Api.PaymentKey, Api.AddressInEra Era)]
-    }
-
--- | Interpret a 'Raw.Builder' (opaque type + params) into a concrete
--- 'ValueBuilder'. Applies defaults (@inputs_per_tx@ = 1, @outputs_per_tx@ = 1),
--- validates invariants, and resolves the destination signing key and address.
+-- | Interpret a 'Raw.Builder' (opaque @\"type\"@ + @\"params\"@) into a
+-- running builder, dying on any config error. The JSON stays here,
+-- as it does for observers and input sources: the builder modules under
+-- @Cardano.Benchmarking.TxCentrifuge.TxAssembly.*@ take plain typed parameter
+-- records ('Value.Params', 'Mint.Params', 'External.Params') and never see
+-- it, so that library is callable without JSON.
 --
--- Each builder pays to (and recycles under) its destination keys: the
--- @destination_signing_keys@ builder param (a list; outputs round-robin over
--- it) or the singular @destination_signing_key@ (setting both is an error),
--- otherwise a per-index built-in key. Addresses are derived from the keys.
-interpretBuilder :: Api.NetworkId -> Int -> Raw.Builder -> IO ValueBuilder
-interpretBuilder networkId builderIndex raw = case Raw.builderType raw of
-  "value" ->
-    case Aeson.Types.parseEither parseValueParams (Raw.builderParams raw) of
-      Left err -> die $ "Builder params error: " ++ err
-      Right (maybeInputs, maybeOutputs, rawFee, maybeDestPath, maybeDestPaths) -> do
-        let nInputs  = fromMaybe 1 maybeInputs
-            nOutputs = fromMaybe 1 maybeOutputs
-        when (nInputs  == 0) $ die "Builder: inputs_per_tx must be >= 1"
-        when (nOutputs == 0) $ die "Builder: outputs_per_tx must be >= 1"
-        when (rawFee   <  0) $ die "Builder: fee must be >= 0"
-        let readDestinations path = do
-              eitherSkey <- Fund.readSigningKey path
-              case eitherSkey of
-                Left err ->
-                  die $ "destination signing key (" ++ path ++ "): " ++ err
-                Right skey -> pure (skey, Fund.deriveAddress networkId skey)
-        dests <- case (maybeDestPath, maybeDestPaths) of
-          (Just _, Just _) -> die $
-            "Builder: set destination_signing_key or"
-            ++ " destination_signing_keys, not both"
-          (Nothing, Just []) ->
-            die "Builder: destination_signing_keys must be non-empty"
-          (Nothing, Just paths) -> mapM readDestinations paths
-          (Just path, Nothing)  -> (:[]) <$> readDestinations path
-          (Nothing, Nothing)    ->
-            pure [createSigningKeyAndAddress networkId builderIndex]
-        pure ValueBuilder
-          { inputsPerTx  = nInputs
-          , outputsPerTx = nOutputs
-          , fee          = rawFee
-          , destinations = dests
-          }
-  other -> die $
-    "Builder: unknown type " ++ show other ++ ", expected \"value\""
+-- The config's @\"type\"@ follows those module names: the two transaction
+-- shapes this binary owns, @\"value\"@ and @\"mint\"@, are built in, and
+-- everything obscure is the operator's own program behind the @\"external\"@
+-- door. A new in-tree shape is a module exposing a typed @mk@, plus its
+-- interpretation and dispatch case here.
+interpretBuilder
+  :: Api.NetworkId
+  -> Api.LedgerProtocolParameters Era
+  -- ^ The chain's initial protocol parameters as 'loadConfig' derived them
+  -- from the node config's genesis files, shared by every builder.
+  -> FilePath
+  -- ^ The path the config's @nodeConfig@ named, passed to an @\"external\"@
+  -- helper in its init line.
+  -> Int
+  -- ^ The builder's zero-based index, seeding the built-in fallback
+  -- destination key.
+  -> String
+  -- ^ The builder's name (the workload name), prefixing every error.
+  -> Raw.Builder
+  -> IO (TxAssembly.BuilderSpec, [String], TxAssembly.Builder)
+interpretBuilder networkId genesisProtocolParams nodeConfigPath
+                 builderIndex builderName raw =
+  case Raw.builderType raw of
+
+    "value" -> do
+      (maybeInputs, maybeOutputs, rawFee, maybeDestPath, maybeDestPaths) <-
+        parseParamsOrDie "value" parseValueParams
+      spec <- mkSpecOrDie (fromMaybe 1 maybeInputs) maybeDestPath maybeDestPaths
+      (announce, build) <- either dieB pure $ Value.mk spec Value.Params
+        { Value.outputsPerTx = fromMaybe 1 maybeOutputs
+        , Value.fee          = rawFee
+        }
+      pure (spec, announce, build)
+
+    "mint" -> do
+      rm <- parseParamsOrDie "mint" parseMintParams
+      spec <- mkSpecOrDie (rmInputsPerTx rm) (rmDestPath rm) (rmDestPaths rm)
+      -- The load knob, with no default: the benchmark loop scripts count
+      -- their first integer down to 1,000,000, so the redeemer decides how
+      -- much work the script does — and "execution_units" must be what that
+      -- work costs, calibrated for this exact pair. Requiring both together
+      -- keeps the two from drifting apart silently.
+      redeemerData <- readScriptDataOrDie "redeemer"
+        (rmRedeemerFile rm) (rmRedeemerInline rm) Nothing
+      -- Not configurable: the protocol parameters belong to the chain, which
+      -- the top-level "nodeConfig" already names. Two builders on one chain
+      -- cannot have different ones.
+      (announce, build) <- Mint.mk spec Mint.Params
+        { Mint.protocolParams  = genesisProtocolParams
+        , Mint.outputsPerTx    = rmOutputsPerTx rm
+        , Mint.fee             = rmFee rm
+        , Mint.scriptFile      = rmScriptFile rm
+        , Mint.redeemer        = redeemerData
+        , Mint.executionSteps  = rmExecutionSteps rm
+        , Mint.executionMemory = rmExecutionMemory rm
+        } >>= either dieB pure
+      pure (spec, announce, build)
+
+    "external" -> do
+      (cmd, maybeInputs, maybeTimeout, maybeDestPath, maybeDestPaths) <-
+        parseParamsOrDie "external" parseExternalParams
+      spec <- mkSpecOrDie (fromMaybe 1 maybeInputs) maybeDestPath maybeDestPaths
+      (announce, build) <- External.mk spec External.Params
+        { External.command                = cmd
+        , External.responseTimeoutSeconds = fromMaybe 30 maybeTimeout
+          -- The chain's facts, not this builder's: a helper is told them so
+          -- it cannot be pointed at a different chain than the generator
+          -- submits to.
+        , External.networkId              = networkId
+        , External.nodeConfigFile         = nodeConfigPath
+        , External.protocolParams         = genesisProtocolParams
+        } >>= either dieB pure
+      pure (spec, announce, build)
+
+    other -> die $
+      "Builder " ++ builderName ++ ": unknown type " ++ show other
+      ++ ", expected \"value\", \"mint\" or \"external\""
+
   where
+
+    dieB :: String -> IO a
+    dieB err = die $ "Builder " ++ builderName ++ ": " ++ err
+
+    parseParamsOrDie :: String -> (Aeson.Value -> Aeson.Types.Parser a) -> IO a
+    parseParamsOrDie what parser =
+      case Aeson.Types.parseEither parser (Raw.builderParams raw) of
+        Left err -> dieB $ what ++ " params: " ++ err
+        Right parsed -> pure parsed
+
+    resolveDestinations =
+      resolveDestinationKeys networkId builderIndex builderName
+
+    -- The two things every builder is asked for, settled the same way
+    -- whatever type parsed them. Both bounds are checked here, where the
+    -- fields that carry them are named and an error can quote the spelling an
+    -- operator wrote: the builder modules take the result as given. The spec
+    -- is handed back out of 'interpretBuilder' because the caller needs the
+    -- same two values — to announce the addresses, to size each pull, and to
+    -- answer a recovery query — and re-deriving them is what let them drift
+    -- apart before.
+    mkSpecOrDie inputsPerTx maybeDestPath maybeDestPaths = do
+      when (inputsPerTx == 0) $ dieB "inputs_per_tx must be >= 1"
+      dests <- resolveDestinations maybeDestPath maybeDestPaths
+      pure TxAssembly.BuilderSpec
+        { TxAssembly.specInputsPerTx  = inputsPerTx
+        , TxAssembly.specDestinations = dests
+        }
+
+    readScriptDataOrDie field maybeFile maybeInline maybeDefault =
+      readScriptData field maybeFile maybeInline maybeDefault
+        >>= either dieB pure
+
+    -- One parser per builder type, each naming every field it takes and
+    -- sharing no field reader with the others. Several spellings repeat —
+    -- @inputs_per_tx@ in all three, the destination pair in all three — and
+    -- that repetition is the point: a type's accepted params are readable in
+    -- one place, and changing one type's schema cannot reach another's. Do not
+    -- factor the common fields back out.
     parseValueParams = Aeson.withObject "ValueParams" $ \o ->
       (,,,,) <$> o .:? "inputs_per_tx"
              <*> o .:? "outputs_per_tx"
              <*> o .:  "fee"
              <*> o .:? "destination_signing_key"
              <*> o .:? "destination_signing_keys"
+
+    parseExternalParams = Aeson.withObject "ExternalParams" $ \o ->
+      (,,,,) <$> o .:  "command"
+             <*> o .:? "inputs_per_tx"
+             <*> o .:? "response_timeout_seconds"
+             <*> o .:? "destination_signing_key"
+             <*> o .:? "destination_signing_keys"
+
+    parseMintParams = Aeson.withObject "MintParams" $ \o -> do
+      maybeDestPath   <- o .:? "destination_signing_key"
+      maybeDestPaths  <- o .:? "destination_signing_keys"
+      inputsPerTx     <- o .:? "inputs_per_tx"  .!= 1
+      outputsPerTx    <- o .:? "outputs_per_tx" .!= 1
+      rawFee          <- o .:  "fee"
+      scriptFile      <- o .:  "script_file"
+      redeemerFile    <- o .:? "redeemer_file"
+      redeemerInline  <- o .:? "redeemer"
+      (steps, memory) <- parseExecutionUnits =<< o .: "execution_units"
+      pure RawMintParams
+        { rmInputsPerTx     = inputsPerTx
+        , rmOutputsPerTx    = outputsPerTx
+        , rmFee             = rawFee
+        , rmDestPath        = maybeDestPath
+        , rmDestPaths       = maybeDestPaths
+        , rmScriptFile      = scriptFile
+        , rmRedeemerFile    = redeemerFile
+        , rmRedeemerInline  = redeemerInline
+        , rmExecutionSteps  = steps
+        , rmExecutionMemory = memory
+        }
+
+    -- The script's cost as somebody else calibrated it. Both fields are
+    -- required: there is no sane default, and the three ways a wrong figure
+    -- bites (the fee floor, block packing, phase-2 cutoff) are all worse than
+    -- a startup error.
+    parseExecutionUnits = Aeson.withObject "execution_units" $ \o ->
+      (,) <$> o .: "steps" <*> o .: "memory"
+
+-- | The @\"mint\"@ params as parsed, nothing read or decoded yet:
+-- 'interpretBuilder' turns this into the typed 'Mint.Params' — reading the
+-- signing keys, decoding the redeemer and obtaining the protocol parameters.
+data RawMintParams = RawMintParams
+  { rmInputsPerTx     :: !Natural
+  , rmOutputsPerTx    :: !Natural
+  , rmFee             :: !Integer
+  , rmDestPath        :: !(Maybe FilePath)
+  , rmDestPaths       :: !(Maybe [FilePath])
+  , rmScriptFile      :: !FilePath
+  , rmRedeemerFile    :: !(Maybe FilePath)
+  , rmRedeemerInline  :: !(Maybe Aeson.Value)
+  , rmExecutionSteps  :: !Natural
+  , rmExecutionMemory :: !Natural
+  }
+
+-- | Resolve the destination fields into signing keys and the addresses they
+-- control: read the named @.skey@ file(s), or fall back to the built-in
+-- per-builder key when neither field is given. Setting both is an error, as
+-- is an explicitly empty list. Dies on any failure; the result is non-empty.
+resolveDestinationKeys
+  :: Api.NetworkId
+  -> Int
+  -> String
+  -> Maybe FilePath
+  -> Maybe [FilePath]
+  -> IO (NE.NonEmpty (Api.SigningKey Api.PaymentKey, Api.AddressInEra Era))
+resolveDestinationKeys networkId builderIndex builderName
+                       maybeDestPath maybeDestPaths =
+  case (maybeDestPath, maybeDestPaths) of
+    (Just _, Just _) -> dieB
+      "set destination_signing_key or destination_signing_keys, not both"
+    -- Every branch answers with at least one destination, so what a builder
+    -- is handed is non-empty by construction rather than by a check made
+    -- again further in.
+    (Nothing, Just paths) -> case NE.nonEmpty paths of
+      Nothing -> dieB "destination_signing_keys must be non-empty"
+      Just nePaths -> mapM readDestination nePaths
+    (Just path, Nothing)  -> NE.singleton <$> readDestination path
+    (Nothing, Nothing)    ->
+      either dieB (pure . NE.singleton)
+        (createSigningKeyAndAddress networkId builderIndex)
+  where
+    dieB :: String -> IO a
+    dieB err = die $ "Builder " ++ builderName ++ ": " ++ err
+    readDestination path = do
+      eitherSkey <- Fund.readSigningKey path
+      case eitherSkey of
+        Left err ->
+          dieB $ "destination signing key (" ++ path ++ "): " ++ err
+        Right skey -> pure (skey, Fund.deriveAddress networkId skey)
+
+-- | Built-in fallback signing key and address for a builder index, used when
+-- a builder has no @destination_signing_key(s)@. Builds the key from a fixed
+-- hex string whose last 3 characters are the index, so two builders without
+-- explicit keys never share an address, and derives the address via
+-- 'Fund.deriveAddress'.
+createSigningKeyAndAddress
+  :: Api.NetworkId
+  -> Int
+  -> Either String (Api.SigningKey Api.PaymentKey, Api.AddressInEra Era)
+createSigningKeyAndAddress networkId n
+  | n < 0 || n > 999 = Left $
+      "builder index out of range for the built-in destination key (0-999): "
+      ++ show n
+  | otherwise =
+      -- Hex string (32 bytes = 64 hex chars): 61 fixed chars plus the 3-char
+      -- index suffix. Raw key bytes, not CBOR: an .skey file's "cborHex" has
+      -- a "5820" type-and-length prefix in front of these.
+      let prefix =
+            "bed03030fd08a600647d99fa7cd94dae3ddab99b199c3f08f81949db3e422"
+          suffix = printf "%03d" n
+          hex = prefix ++ suffix
+      in case Api.deserialiseFromRawBytesHex
+                @(Api.SigningKey Api.PaymentKey)
+                (BS8.pack hex) of
+        Left err ->
+          Left $ "built-in destination key: " ++ show err
+        Right signingKey ->
+          Right (signingKey, Fund.deriveAddress networkId signingKey)
+
+-- | One piece of script data from the config: the inline JSON value, or the
+-- file the config names, or a caller-supplied default where the piece has one
+-- (the mint builder's redeemer does not — it has to agree with the declared
+-- execution units, so there is nothing sensible to default it to). Both
+-- spellings are detailed-schema ScriptData JSON; giving file and inline at
+-- once is an error.
+readScriptData
+  :: String
+  -- ^ Field name, for errors: the inline field, @\<field\>_file@ the other.
+  -> Maybe FilePath
+  -> Maybe Aeson.Value
+  -> Maybe Api.ScriptData
+  -> IO (Either String Api.HashableScriptData)
+readScriptData field maybeFile maybeInline maybeDefault =
+  case (maybeFile, maybeInline) of
+    (Just _, Just _) -> pure $ Left $
+      "has both \"" ++ field ++ "_file\" and \"" ++ field ++ "\", give one"
+    (Just path, Nothing) -> do
+      eitherValue <- Aeson.eitherDecodeFileStrict' path
+      pure $ case eitherValue of
+        Left err -> Left $ field ++ "_file (" ++ path ++ "): " ++ err
+        Right value -> fromJsonValue (field ++ "_file (" ++ path ++ ")") value
+    (Nothing, Just value) -> pure $ fromJsonValue ("\"" ++ field ++ "\"") value
+    (Nothing, Nothing) -> pure $ case maybeDefault of
+      Just scriptData -> Right (Api.unsafeHashableScriptData scriptData)
+      Nothing -> Left $
+        "needs \"" ++ field ++ "_file\", a detailed-schema ScriptData JSON"
+        ++ " file, or an inline \"" ++ field ++ "\" with the same JSON"
+  where
+    fromJsonValue what value =
+      first
+        (\err -> what ++ ": " ++ show err)
+        (Api.scriptDataFromJsonDetailedSchema value)
 
 --------------------------------------------------------------------------------
 -- Observer interpretation.
@@ -805,57 +1053,6 @@ interpretObserver raw = case Raw.observerType raw of
     parseN2C = Aeson.withObject "N2C ObserverParams" $ \o ->
       NodeToClient <$> o .: "socket_path"
                    <*> o .: "confirmation_depth"
-
---------------------------------------------------------------------------------
--- Signing key loading
---------------------------------------------------------------------------------
-
--- | Built-in fallback signing key and address for a builder index, used when a
--- builder has no 'destination_signing_key'. Builds the key from a hex string,
--- applying an integer suffix to the last 3 hex characters, and derives its
--- address via 'deriveAddress'.
-createSigningKeyAndAddress
-  :: Api.NetworkId
-  -> Int
-  -> (Api.SigningKey Api.PaymentKey, Api.AddressInEra Era)
-createSigningKeyAndAddress networkId n
-  | n < 0 || n > 999 =
-    error $ "createSigningKeyAndAddress: out of range (0-999): " ++ show n
-  | otherwise =
-      let -- Hex string (32 bytes = 64 hex chars).
-          -- We use 61 chars + 3 chars suffix = 64 chars total.
-          -- If the input string is a CBOR-encoded hex string (e.g. from an
-          -- .skey file), strip the first 4 characters ("5820") which represent
-          -- the CBOR type and length prefix for 32 bytes of raw data.
-          prefix = "bed03030fd08a600647d99fa7cd94dae3ddab99b199c3f08f81949db3e422"
-          suffix = printf "%03d" n
-          hex = prefix ++ suffix
-          eitherSkey = Api.deserialiseFromRawBytesHex
-                        @(Api.SigningKey Api.PaymentKey)
-                        (BS8.pack hex)
-      in case eitherSkey of
-        Left err -> error $
-                      "createSigningKeyAndAddress: Failed to deserialise: "
-                      ++ show err
-        Right signingKey ->
-          (signingKey, Fund.deriveAddress networkId signingKey)
-
---------------------------------------------------------------------------------
--- Cardano parameters
---------------------------------------------------------------------------------
-
-{-- TODO: Construct a minimal protocol parameters, see TxAssembly.hs last line.
-data ProtocolParameters = ProtocolParameters
-  { epochLength :: Integer
-  , minFeeA     :: Integer
-  , minFeeB     :: Integer
-  } 
-
-instance Aeson.FromJSON ProtocolParameters where
-  parseJSON = Aeson.withObject "ProtocolParameters" $ \o -> do
-    pp <- o .: "params"
-    ProtocolParameters <$> pp .: "epoch_length" <*> pp .: "min_fee_a" <*> pp .: "min_fee_b"
---}
 
 --------------------------------------------------------------------------------
 -- Initialization
@@ -894,6 +1091,16 @@ loadConfig
           -- no consumer has to convert: the fund and address code takes the
           -- id, the connections take the magic.
         , Api.NetworkMagic
+          -- | The path the config's @nodeConfig@ named. Retained because it
+          -- is the chain's identity: an @\"external\"@ helper is told it, so
+          -- it can reach anything only the genesis holds without being
+          -- configured with a second, driftable copy of the same path.
+        , FilePath
+          -- | The chain's initial protocol parameters, derived from the
+          -- genesis files the node config names. Derived here because this is
+          -- where the node config was parsed, and once, however many builders
+          -- want them.
+        , Api.LedgerProtocolParameters Era
           -- | Logging / metrics tracers.
         , Tracing.Tracers
         )
@@ -931,6 +1138,29 @@ loadConfig = do
   codecConfig  <- protocolToCodecConfig protocol
   networkId    <- protocolToNetworkId protocol
   networkMagic <- protocolToNetworkMagic protocol
+
+  -- The genesis files the node config names, folded into the chain's initial
+  -- protocol parameters (see Cardano.Benchmarking.TxCentrifuge.ProtocolParams:
+  -- the ledger's own era-upgrade fold, so no node is asked and every node can
+  -- be remote). Derived here, where the node config was already parsed; the
+  -- paths are relative-resolved against the config file's directory by
+  -- 'parseNodeConfigurationFP', the node's own rule.
+  --
+  -- The node's protocol setup above has already read these files once to build
+  -- its 'ProtocolInfo'; it does not hand the decoded genesis back, so this
+  -- folds them a second time. Once, for the whole process, however many
+  -- builders want them.
+  --
+  -- A failure here is fatal, which is a deliberate choice over carrying it to
+  -- whoever turns out to need it. The parameters are the chain's, so a config
+  -- that cannot yield them is a config no script transaction can be built
+  -- against — better said at startup, and said on a @--dry-run@ too, than
+  -- discovered when someone adds a @\"mint\"@ builder. The cost is that a
+  -- leios node config naming no @DijkstraGenesisFile@ is refused even for a
+  -- run of nothing but @\"value\"@ builders, where the node itself would
+  -- default it: relax that here, not downstream, if it ever matters.
+  genesisFiles   <- either die pure (protocolToGenesisFiles nodeConfig)
+  protocolParams <- either die pure =<< ProtocolParams.fromGenesisFiles genesisFiles
 
   -- Where the initial funds come from. Look the initial_inputs source up in
   -- the raw config (validate also checks the reference, but the source is read
@@ -987,7 +1217,8 @@ loadConfig = do
   tracers <- TracingDispatcher.setupTracers configFile
 
   pure ( isDryRun, validated, initialFunds
-       , codecConfig, networkId, networkMagic, tracers
+       , codecConfig, networkId, networkMagic
+       , nodeConfigPath, protocolParams, tracers
        )
 
 --------------------------------------------------------------------------------
@@ -1021,6 +1252,48 @@ mkNodeConfig configFp_ = do
       , pncShutdownConfig = Last $ Just $ ShutdownConfig Nothing Nothing
       , pncConfigFile = Last $ Just configFp
       }
+
+-- | The genesis files the node config names, by path, for deriving the
+-- chain's initial protocol parameters (see
+-- "Cardano.Benchmarking.TxCentrifuge.ProtocolParams"). Answers 'Left' when a
+-- file the build's era needs is not named, which only the leios-prototype
+-- build can hit: there the Dijkstra genesis is required, since there is no
+-- deriving Dijkstra parameters without it, and the node config may leave it
+-- out. Every other build names all three files it needs, so this cannot fail.
+--
+-- Whether a 'Left' is fatal is the caller's call, not this function's: only a
+-- @\"mint\"@ builder ever forces the answer, so a run whose builders are all
+-- @\"value\"@ is unaffected.
+protocolToGenesisFiles
+  :: NodeConfiguration -> Either String ProtocolParams.GenesisFiles
+protocolToGenesisFiles nodeConfig =
+  case ncProtocolConfig nodeConfig of
+    NodeProtocolConfigurationCardano
+      _byronCfg shelleyCfg alonzoCfg conwayCfg
+#ifdef LEIOS_PROTOTYPE
+      maybeDijkstraCfg
+#else
+      _maybeDijkstraCfg
+#endif
+      _hardforkCfg _checkpointsCfg -> do
+#ifdef LEIOS_PROTOTYPE
+        dijkstraGenesis <- case maybeDijkstraCfg of
+          Nothing  -> Left $
+            "node config: no DijkstraGenesisFile, which deriving the initial"
+            ++ " Dijkstra protocol parameters needs"
+          Just cfg -> Right (unGenesisFile (npcDijkstraGenesisFile cfg))
+#endif
+        pure ProtocolParams.GenesisFiles
+          { ProtocolParams.shelleyGenesisFile =
+              unGenesisFile (npcShelleyGenesisFile shelleyCfg)
+          , ProtocolParams.alonzoGenesisFile =
+              unGenesisFile (npcAlonzoGenesisFile alonzoCfg)
+          , ProtocolParams.conwayGenesisFile =
+              unGenesisFile (npcConwayGenesisFile conwayCfg)
+#ifdef LEIOS_PROTOTYPE
+          , ProtocolParams.dijkstraGenesisFile = dijkstraGenesis
+#endif
+          }
 
 mkConsensusProtocol
   :: NodeConfiguration -> IO (Either String SomeConsensusProtocol)

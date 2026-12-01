@@ -1,0 +1,39 @@
+{
+  "initial_inputs": { "source": "test-funds" },
+  "input_sources": {
+    "test-funds": {
+      "type": "genesis_utxo_keys",
+      "params": {
+        "signing_keys_file": "/dev/null"
+      }
+    }
+  },
+  "builder": {
+    "type": "mint",
+    "params": {
+      "fee": 1300000,
+      "script_file": "data/LoopV3.plutus",
+      "redeemer": { "int": 1003777 },
+      "execution_units": { "steps": 3104924739, "memory": 13999476 }
+    },
+    "recycle": { "type": "on_pull" }
+  },
+  "workloads": {
+    "mint-loop": {
+      "rate_limit": {
+        "type": "token_bucket",
+        "scope": "shared",
+        "params": {
+          "tps": 100
+        }
+      },
+      "max_batch_size": 500,
+      "targets": {
+        "node-01": {
+          "addr": "127.0.0.1",
+          "port": 3001
+        }
+      }
+    }
+  }
+}

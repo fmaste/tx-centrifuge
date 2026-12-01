@@ -204,9 +204,9 @@ data BuilderTrace
       !String !Chain.TxRef
       ![Api.AddressInEra Era] [Fund.Fund] [Fund.Fund]
   | -- | A dust batch was dropped: its total input value did not cover the fee,
-    -- so @buildTx@ in "Cardano.Benchmarking.TxCentrifuge.TxAssembly" produced
-    -- no valid change output. The inputs are abandoned (dropped from the
-    -- builder loop, not recycled) and the service stays up.
+    -- so @buildTx@ in "Cardano.Benchmarking.TxCentrifuge.TxAssembly.Value"
+    -- produced no valid change output. The inputs are abandoned (dropped from
+    -- the builder loop, not recycled) and the service stays up.
     --
     -- * 'String': builder name (the workload name).
     -- * @['Fund.Fund']@: the dropped input funds (from @DDetailed@).

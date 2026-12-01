@@ -39,7 +39,8 @@
 --    scope. The cost is that two separately unwrapped values cannot be shown
 --    to be in the same era, so whatever the builder pairs (its destination
 --    addresses and the transaction it signs) has to be unwrapped together,
---    restructuring @interpretBuilder@ and the builder loop around one match.
+--    restructuring the builder factories and the builder loop around one
+--    match.
 --
 -- 2. An era type parameter. @Tracing.Tracers@ and the builder traces become
 --    @Tracers era@ (they hold an @Api.AddressInEra era@), the builder record
@@ -78,7 +79,7 @@ type Era = Api.ConwayEra
 
 -- | Value-level witness of 'Era', for cardano-api builders that take an
 -- 'Api.ShelleyBasedEra' argument (such as
--- @Cardano.Benchmarking.TxCentrifuge.TxAssembly.buildTx@).
+-- @Cardano.Benchmarking.TxCentrifuge.TxAssembly.Value.buildTx@).
 era :: Api.ShelleyBasedEra Era
 #ifdef LEIOS_PROTOTYPE
 era = Api.ShelleyBasedEraDijkstra
