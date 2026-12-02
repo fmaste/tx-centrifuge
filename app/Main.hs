@@ -182,6 +182,19 @@ main' = do
     , tracers
     ) <- loadConfig
 
+  -- Dump the protocol parameters the run will enforce, on every start (dry run
+  -- or not): so a Plutus script's execution-unit budget can be re-calibrated
+  -- against them, and so every run leaves on disk the parameters it actually
+  -- used. These are what 'ProtocolParams.fromGenesisFiles' folds from the
+  -- genesis (cost models, the Alonzo @extraConfig@ injection and all), not what
+  -- the on-disk genesis files alone say. The JSON is the ledger protocol
+  -- parameters' own shape -- what @cardano-cli query protocol-parameters@ emits
+  -- and the Plutus cost tooling reads.
+  let protocolParamsPath = "protocol-parameters.json"
+  BS8.writeFile protocolParamsPath $
+    Api.prettyPrintJSON (Api.unLedgerProtocolParameters genesisProtocolParams)
+  hPutStrLn stderr $ "Wrote protocol parameters to " ++ protocolParamsPath
+
   -- Dry run: config and protocol have been validated above, and the funds are
   -- validated by running their fold, which is what reads the fund file or
   -- queries the node.
