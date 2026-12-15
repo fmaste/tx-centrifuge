@@ -161,6 +161,17 @@ leiosFetchClient observerName queue broadcast =
       request Seq.:< rest -> do
         STM.writeTVar queue rest
         pure $ LF.MkSomeLeiosFetchJob
+          -- The node's own client decides here whether a dequeued request is
+          -- still worth sending, binds per-peer state before decoding and
+          -- cleans up after the handler. This one has none of that: a request
+          -- is in the queue because a confirmed block certified its EB, which
+          -- no later block undoes, so it is always sent and the reply goes
+          -- straight to 'received'.
+          LF.LeiosFetchJobActions
+            { LF.beforeDispatch   = pure True
+            , LF.beforeReceive    = pure ()
+            , LF.withReplyHandler = id
+            }
           (MsgLeiosBlockRequest (requestPoint request))
           (\case MsgLeiosBlock eb -> received request eb)
 

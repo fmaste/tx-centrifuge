@@ -217,24 +217,37 @@ type N2NCodecs =
     BSL.ByteString BSL.ByteString BSL.ByteString
 #endif
 
+-- | A mini-protocol's ingress limit, in the type 'NetMux.miniProtocolLimits'
+-- has. ouroboros-network 2.1.0.0 split it per direction; every protocol here
+-- runs as initiator only, so the responder side is never read and the same
+-- limit goes on both.
+#if MIN_VERSION_ouroboros_network(2,1,0)
+type IngressLimits = NetMux.DirectionalLimits
+#else
+type IngressLimits = NetMux.MiniProtocolLimits
+#endif
+
+ingressLimits :: Int -> IngressLimits
+#if MIN_VERSION_ouroboros_network(2,1,0)
+ingressLimits = NetMux.symmetricLimits . NetMux.MiniProtocolLimits
+#else
+ingressLimits = NetMux.MiniProtocolLimits
+#endif
+
 -- | Protocol limits matching cardano-diffusion defaults.
 -- See Cardano.Network.NodeToNode.defaultMiniProtocolParameters.
 
-blockFetchLimits :: NetMux.MiniProtocolLimits
-blockFetchLimits = NetMux.MiniProtocolLimits
-                     { NetMux.maximumIngressQueue = 20_000_000 }
+blockFetchLimits :: IngressLimits
+blockFetchLimits = ingressLimits 20_000_000
 
-chainSyncLimits :: NetMux.MiniProtocolLimits
-chainSyncLimits = NetMux.MiniProtocolLimits
-                    { NetMux.maximumIngressQueue = 300_000 }
+chainSyncLimits :: IngressLimits
+chainSyncLimits = ingressLimits 300_000
 
-keepAliveLimits :: NetMux.MiniProtocolLimits
-keepAliveLimits = NetMux.MiniProtocolLimits
-                    { NetMux.maximumIngressQueue = 1_500 }
+keepAliveLimits :: IngressLimits
+keepAliveLimits = ingressLimits 1_500
 
-txSubmissionLimits :: NetMux.MiniProtocolLimits
-txSubmissionLimits = NetMux.MiniProtocolLimits
-                       { NetMux.maximumIngressQueue = 10_000_000 }
+txSubmissionLimits :: IngressLimits
+txSubmissionLimits = ingressLimits 10_000_000
 
 -- | Build a BlockFetch mini-protocol.
 mkBlockFetchMiniProtocol
@@ -320,10 +333,8 @@ mkLeiosFetchMiniProtocol
 mkLeiosFetchMiniProtocol codecs client = NetMux.MiniProtocol
   { NetMux.miniProtocolNum    = LeiosNet.leiosFetchMiniProtocolNum
   , NetMux.miniProtocolStart  = Mux.StartOnDemand
-  , NetMux.miniProtocolLimits = NetMux.MiniProtocolLimits
-      { NetMux.maximumIngressQueue =
-          NtN.addSafetyMargin LeiosNet.maxLeiosFetchIngressBytes
-      }
+  , NetMux.miniProtocolLimits = ingressLimits
+      (NtN.addSafetyMargin LeiosNet.maxLeiosFetchIngressBytes)
   , NetMux.miniProtocolRun    = NetMux.InitiatorProtocolOnly
       $ NetMux.MiniProtocolCb $ \_ctx channel ->
           Driver.runPipelinedPeer

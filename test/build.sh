@@ -22,11 +22,11 @@ nix build --no-link --print-out-paths .#tx-centrifuge \
   --override-input cardano-node github:IntersectMBO/cardano-node/c2ebdc87dfe07706a83e52f219e712c60d1b0a56
 echo ""
 echo "------------------------------------------------------------"
-echo "Building with cardano-node \"leios-protoype\" (2026-11-30) ..."
+echo "Building with cardano-node \"leios-protoype\" 2026w50 ...   "
 echo "------------------------------------------------------------"
 echo ""
 nix build --no-link --print-out-paths .#tx-centrifuge \
-  --override-input cardano-node github:IntersectMBO/cardano-node/8a33f46f1a21b82190ddd90c566f47f668e03faf
+  --override-input cardano-node github:IntersectMBO/cardano-node/abef1282d116c90edf22b16b859412eb19dc345d
 echo ""
 echo "------------------------------------------------------------"
 echo "Builiding as repo says ..."
